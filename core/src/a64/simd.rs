@@ -378,7 +378,7 @@ fn across(c: &mut Cpu, i: u32, u: u32, s: u32, op: u32) {
         0x0a => if sg { (0..cnt).map(w).max().unwrap() as u64 & mask(s) } else { (0..cnt).map(|k| g(&n, s, k)).max().unwrap() },
         0x1a => if sg { (0..cnt).map(w).min().unwrap() as u64 & mask(s) } else { (0..cnt).map(|k| g(&n, s, k)).min().unwrap() },
         0x1b if sg => (0..cnt).map(|k| g(&n, s, k)).fold(0u64, |a, b| a.wrapping_add(b)) & mask(s),
-        0x0c | 0x0f => { if q == 0 || s & 1 != 0 { return c.undef(i); } let h = |a, b| fpu::best(false, a, b, s >> 1 == 0, op == 0x0c, c.fpcr); h(h(n[0] & 0xffff_ffff, n[0] >> 32), h(n[1] & 0xffff_ffff, n[1] >> 32)) }
+        0x0c | 0x0f => { if q == 0 || s & 1 != 0 || sg { return c.undef(i); /* (without a sign: of half precision) */ } let h = |a, b| fpu::best(false, a, b, s >> 1 == 0, op == 0x0c, c.fpcr); h(h(n[0] & 0xffff_ffff, n[0] >> 32), h(n[1] & 0xffff_ffff, n[1] >> 32)) }
         _ => return c.undef(i),
     };
     c.v[rd(i)] = [r, 0];
@@ -463,6 +463,8 @@ fn by_elem(c: &mut Cpu, i: u32, scalar: bool, q: u32, u: u32) {
     let (n, d) = (c.v[rn(i)], rd(i));
     let o = c.v[d];
     let mut r = [0u64; 2];
+    // complex numbers
+    if u == 1 && matches!(op, 1 | 3 | 5 | 7) { return c.undef(i); }
     if matches!(op, 1 | 5 | 9) && sz >= 2 {
         let dbl = sz == 3;
         let s = sz;

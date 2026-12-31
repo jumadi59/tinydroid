@@ -74,7 +74,7 @@ Under Wine it starts for [our tests on GitHub](testing.md#windows-and-the-browse
 
 When started in a macOS graphical session, `tinydroid` opens a native AppKit/QuartzCore window with CoreAudio sound; over SSH or without a graphical session, use `--serve 8080 --net` or `--script "..."`. OpenGL ES hardware rendering loads ANGLE on Metal (`libEGL.dylib` + `libGLESv2.dylib`) from `TINYDROID_ANGLE`, beside the executable, `../Frameworks`, `~/tinydroid-tools/angle`, or Homebrew, renders fullscreen 3D directly into a `CAMetalLayer`, and falls back to the CPU renderer otherwise.
 
-To package a signed macOS `.app` bundle (with Hardened Runtime `MAP_JIT` entitlements in `tools/mac/entitlements.plist` and auto-bundled ANGLE Metal Frameworks) and a drag-to-Applications `.dmg`:
+To package a signed macOS `.app` bundle (with the Hardened Runtime entitlements for translated code in `tools/mac/entitlements.plist` and auto-bundled ANGLE Metal Frameworks) and a drag-to-Applications `.dmg`:
 
     tools/mac/bundle.sh image target/Tinydroid.app
     tools/mac/dmg.sh target/Tinydroid.app target/tinydroid-macos.dmg

@@ -2,6 +2,10 @@
 fn main() {
     println!("cargo:rerun-if-changed=sqlite");
     println!("cargo:rerun-if-changed=../lang");
+    // `jit`: there is a translator for native code (a64/jit), on processors that are not x86 the one in arm.rs
+    println!("cargo:rustc-check-cfg=cfg(jit)");
+    let (arch, os) = (std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default(), std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default());
+    if arch == "x86_64" || arch == "aarch64" && os == "macos" { println!("cargo:rustc-cfg=jit"); }
     // src/lang.rs takes this list in: every file there is a language, so that nothing else has to change for a new one
     let mut l: Vec<_> = std::fs::read_dir("../lang").unwrap().map(|e| std::fs::canonicalize(e.unwrap().path()).unwrap()).filter(|p| p.extension().is_some_and(|x| x == "txt")).collect();
     l.sort();

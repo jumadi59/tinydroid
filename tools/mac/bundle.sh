@@ -1,7 +1,7 @@
 #!/bin/bash
 # bundle.sh [image-dir] [out.app]: package a built macOS Tinydroid binary into a Tinydroid.app bundle
 # with Info.plist, High-DPI support, URL scheme registration, bundled ANGLE Metal Frameworks,
-# Hardened Runtime entitlements (MAP_JIT), and ad-hoc or Developer ID code signing.
+# Hardened Runtime entitlements (translated code), and ad-hoc or Developer ID code signing.
 #
 # Optional env vars:
 #   TINYDROID_BIN       path to built binary (default: target/release/tinydroid)
@@ -80,7 +80,7 @@ cat > "$OUT/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Sign the executable and bundle with MAP_JIT + unsigned executable memory entitlements
+# Sign the executable and bundle with the entitlements for translated code
 codesign "${SIGN_ARGS[@]}" --entitlements "$ENT" "$OUT/Contents/MacOS/tinydroid"
 codesign "${SIGN_ARGS[@]}" --entitlements "$ENT" "$OUT"
 echo "Built and signed ($SIGN_ID) $OUT"

@@ -5,7 +5,7 @@ use tinydroid_core::a64::cpu::*;
 #[cfg(all(unix, not(target_os = "macos"), target_arch = "x86_64"))]
 #[path = "../../host/src/unix/code.rs"]
 mod code;
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[cfg(target_os = "macos")]
 #[path = "../../host/src/mac/code.rs"]
 mod code;
 #[cfg(windows)]
@@ -13,11 +13,11 @@ mod code;
 mod code;
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
     { let j = std::env::var("JIT").unwrap_or_default(); if j != "0" { code::provide(8 << 20, j == "less", 0).unwrap(); } }
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(any(target_os = "macos", all(unix, target_arch = "x86_64")))]
     code::catch(11);
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[cfg(target_os = "macos")]
     code::catch(10);
     #[cfg(windows)]
     code::catch();
@@ -52,9 +52,9 @@ fn main() {
         let ok = s == Stop::Hle(0) && format!("{:016x}", c.x[0]) == w[2];
         if !ok { bad += 1; }
         println!("{:10} {:9.1} ms {:7.0} million a second, {:6.1} times as long as native {}", w[0], ms, n as f64 / ms / 1e3, ms / w[3].parse::<f64>().unwrap(), if ok { "" } else { "WRONG" });
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
         if std::env::var("V").is_ok() { if let Some(j) = tinydroid_core::a64::jit::jit() { println!("{}", j.report()); } }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
         if let (Ok(d), Some(j)) = (std::env::var("DUMP"), tinydroid_core::a64::jit::jit()) { for (lo, hi, run, b) in j.units() { let n = format!("{d}/{}-{:x}-{:x}-{run:x}", w[0], lo.wrapping_sub(at as u64), hi.wrapping_sub(at as u64)); std::fs::write(n, b).unwrap(); } }
         if s != Stop::Hle(0) { println!("    {s:x?} at {:x}", c.pc.wrapping_sub(at as u64)); }
     }

@@ -140,7 +140,7 @@ impl Cpu {
 
     /// Execute up to `n` instructions.
     pub fn run(&mut self, n: u32) -> (Stop, u32) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(jit)]
         if super::jit::on() { return super::jit::run(self, n); }
         self.interpret(n)
     }
@@ -149,7 +149,7 @@ impl Cpu {
     /// Not further than to the end of a block
     pub fn walk(&mut self, n: u32) -> (Stop, u32) { self.go(n, 1) }
     /// One block after the other, as long as there is no better way (jit::further)
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub fn stroll(&mut self, n: u32) -> (Stop, u32) { self.go(n, 2) }
     fn go(&mut self, n: u32, how: u32) -> (Stop, u32) {
         self.stop = None;
@@ -199,7 +199,7 @@ impl Cpu {
             t[(i >> 21) as usize](self, i);
             if self.stop.is_some() { break; }
             if how != 0 && i >> 26 & 7 == 5 && i >> 22 != 0x354 {
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(jit)]
                 if how == 2 && super::jit::further(self) { continue; }
                 break;
             }
@@ -554,9 +554,9 @@ fn regoff(c: &mut Cpu, i: u32) {
 fn ldsz(c: &mut Cpu, a: u64, sz: u32) -> u64 { match sz { 0 => c.ld::<u8>(a) as u64, 1 => c.ld::<u16>(a) as u64, 2 => c.ld::<u32>(a) as u64, _ => c.ld::<u64>(a) } }
 fn stsz(c: &mut Cpu, a: u64, sz: u32, v: u64) { match sz { 0 => c.st(a, v as u8), 1 => c.st(a, v as u16), 2 => c.st(a, v as u32), _ => c.st(a, v) } }
 /// Does only one thread of the program run at a time? Then an exclusive store has to look at nothing but the address, as in translated code.
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 fn alone() -> bool { !super::jit::many() }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(jit))]
 fn alone() -> bool { true }
 /// `new` for 1 << sz bytes at `a` if there is still `old`, and nobody comes between. What was there
 fn swap_if(a: u64, sz: u32, old: u64, new: u64) -> u64 {
@@ -578,6 +578,13 @@ fn swap_two(a: u64, sz: u32, old: [u64; 2], new: [u64; 2]) -> [u64; 2] {
         unsafe fn go(a: u64, old: u128, new: u128) -> u128 { core::arch::x86_64::cmpxchg16b(a as usize as *mut u128, old, new, S, S) }
         let j = |v: [u64; 2]| v[0] as u128 | (v[1] as u128) << 64;
         if a & 15 == 0 { let v = unsafe { go(a, j(old), j(new)) }; return [v as u64, (v >> 64) as u64]; }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if a & 15 == 0 {
+        let (v, w): (u64, u64);
+        unsafe { std::arch::asm!("2:", "ldaxp {v}, {w}, [{a}]", "cmp {v}, {x}", "ccmp {w}, {y}, #0, eq", "b.ne 3f", "stlxp {s:w}, {n}, {m}, [{a}]", "cbnz {s:w}, 2b", "b 4f", "3:", "clrex", "4:",
+            a = in(reg) a, x = in(reg) old[0], y = in(reg) old[1], n = in(reg) new[0], m = in(reg) new[1], v = out(reg) v, w = out(reg) w, s = out(reg) _, options(nostack)); }
+        return [v, w];
     }
     let p = a as usize as *mut [u64; 2];
     unsafe { let v = p.read_volatile(); if v == old { p.write_volatile(new); } v }

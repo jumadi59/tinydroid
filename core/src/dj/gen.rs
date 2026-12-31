@@ -1,4 +1,4 @@
-//! From DEX to x86-64, one method at a time.
+//! From DEX to code of this machine, one method at a time. It is written for x86-64, and arm.rs does the same things on ARM64: registers and instructions have the names of the former.
 //!
 //! What a method keeps in its registers stays in registers of this machine as long as there is room. It goes to the frame only when somebody
 //! else may look there: before calls, when the room is needed, and on the ways out. A state (`St`) says where everything is. A place that can
@@ -15,8 +15,8 @@ use std::rc::Rc;
 
 pub struct Made { pub code: Vec<u8>, /* number of an instruction << 18 | where its code is */ pub ways: Vec<u32>, /* number of a call << 16 | its cell */ pub sites: Vec<u32>, /* all cells */ pub cells: Vec<u16>, pub more: More, pub cold: u32, pub ins: u32, /* for tests: where each instruction begins */ pub marks: Vec<(u32, u32)> }
 
-const ABOVE: u8 = crate::a64::jit::x86::A;
-const LESS: u8 = crate::a64::jit::x86::L;
+const ABOVE: u8 = mach::A;
+const LESS: u8 = mach::L;
 /// Registers for values, by number: 0 to 7 are these, 8 to 21 are xmm2 to xmm15. The first six of each kind bring arguments.
 pub const GP: [u8; 8] = [RSI, RDI, 8, 9, 10, 11, RBP, 12];
 const ORDER: [u8; 22] = [6, 0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
@@ -56,7 +56,7 @@ impl St {
     }
 }
 
-/// Four bytes that say how far it is: from their end, or from a table
+/// Something that says how far it is: an instruction (`Asm::link`), or four bytes in a table that begins there
 #[derive(Clone, Copy)]
 enum Jump { Rel(usize), Tab(usize, usize) }
 use Jump::*;
@@ -444,7 +444,7 @@ impl Gen<'_> {
     fn xop(&mut self, p: u8, op: u8, r: u8, y: Xop, wide: bool) {
         match y {
             Xop::Rm(y) => self.a.sse(p, 1, op, false, r, y, 0),
-            Xop::K(k) => { let a = self.a.here(); self.a.sse(p, 1, op, false, r, Rm::P(a), 0); self.pool.push((self.a.len() - 4, if wide { k as u64 } else { k as u32 as u64 }, wide)); }
+            Xop::K(k) => { let j = self.a.sse_k(p, op, r, wide); self.pool.push((j, if wide { k as u64 } else { k as u32 as u64 }, wide)); }
         }
     }
     fn alu(&mut self, op: u8, w: bool, d: u8, y: Op) { match y { Op::Rm(r) => self.a.alu(op, w, d, r), Op::I(k) => self.a.alu_i(op, w, d, k) } }
@@ -538,7 +538,7 @@ impl Gen<'_> {
 
     // ---- from block to block ----
     fn block(&self, p: usize) -> usize { self.lv.flow.num[p] as usize - 1 }
-    fn patch(&mut self, j: &[Jump], to: usize) { for j in j { let (p, d) = match *j { Rel(p) => (p, to as i64 - p as i64 - 4), Tab(p, t) => (p, to as i64 - t as i64) }; self.a.b[p..p + 4].copy_from_slice(&(d as i32).to_le_bytes()); } }
+    fn patch(&mut self, j: &[Jump], to: usize) { for j in j { match *j { Rel(p) => self.a.link(p, to), Tab(p, t) => self.a.b[p..p + 4].copy_from_slice(&((to as i64 - t as i64) as i32).to_le_bytes()) } } }
     fn here(&mut self, j: &[Jump]) { let to = self.a.len(); self.patch(j, to); }
     fn label(&self, b: usize) -> u64 { self.a.at + self.lv.label[b] as u64 - 1 }
     /// What of a state somebody needs behind the beginning of block b
@@ -717,6 +717,7 @@ impl Gen<'_> {
     // ---- beginning and end ----
     fn start(&mut self) {
         if self.lv.calls { self.a.alu(CMP, true, RBX, field(offset_of!(Dj, lim))); self.a.jcc(ABOVE, self.st.grow); }
+        self.a.begin();
         // the first six arguments are in registers
         let w = self.lv.flow.w;
         let live = |g: &Self, v: u32| g.lv.flow.live[v as usize / 64] >> (v % 64) & 1 != 0 && (v as usize) / 64 < w;
@@ -810,7 +811,7 @@ impl Gen<'_> {
         let mut sites = vec![0; exits.len()];
         for (k, p, s) in exits {
             let s = s as usize;
-            if lists[s] == usize::MAX || self.a.len() - lists[s] > 60_000 { lists[s] = self.a.len(); self.list(snaps[s].0, &snaps[s].1); }
+            if lists[s] == usize::MAX || self.a.len() - lists[s] > 60_000 { lists[s] = self.a.len(); self.list(snaps[s].0, &snaps[s].1); self.a.even(); }
             sites[k as usize] = self.a.len();
             self.a.call(self.st.out);
             let far = self.a.len() - lists[s];
@@ -943,15 +944,7 @@ impl Gen<'_> {
         self.out(E);
         let r = self.place(x, w, false);
         self.a.mov(w, RAX, n(r));
-        // the processor does not like the smallest number divided by -1
-        self.a.alu_i(CMP, w, RCX, -1);
-        let j = self.a.jcc8(NE);
-        if rem { self.a.alu(XOR, false, RDX, RDX); } else { self.a.g3(NEG, w, RAX); }
-        let end = self.a.jmp8();
-        self.a.to8(j);
-        self.a.cqo(w);
-        self.a.g3(IDIV, w, RCX);
-        self.a.to8(end);
+        self.a.div(w, rem);
         let d = self.dst(a, w, false, &[r, c]);
         self.a.mov(w, n(d), if rem { RDX } else { RAX });
         self.def(a, w, d);
@@ -1553,8 +1546,7 @@ impl Gen<'_> {
                 let Some(a) = self.result() else { return true };
                 let r = self.place(v, true, true);
                 let d = self.dst(a, true, true, &[r]);
-                self.a.sse(P66, 3, 0x0b, false, n(d), n(r), 1);
-                self.a.u8(match name { b"floor" => 9, b"ceil" => 10, _ => 8 });
+                self.a.round(n(d), n(r), match name { b"floor" => 9, b"ceil" => 10, _ => 8 });
                 self.def(a, true, d);
             }
             (b"abs", b'I' | b'J') => {
@@ -1568,8 +1560,7 @@ impl Gen<'_> {
             (b"abs", b'F' | b'D') => {
                 let Some(a) = self.result() else { return true };
                 let r = self.place(v, w, true);
-                self.a.sse(N, 1, 0x28, false, 0, Rm::P(self.st.signs[w as usize]), 0);
-                self.a.sse(N, 1, 0x55, false, 0, n(r), 0);
+                self.a.abs(w, n(r), self.st.signs[w as usize]);
                 let d = self.dst(a, w, true, &[r]);
                 self.a.sse(N, 1, 0x28, false, n(d), 0, 0);
                 self.def(a, w, d);
@@ -1619,9 +1610,8 @@ impl Gen<'_> {
             let i = self.place(i, false, false);
             self.a.mov(false, RAX, hp(n(o), co));
             self.a.lea(true, RCX, hp(n(o), da));
-            self.a.shift_i(SHR, false, RAX, 1);
-            // the lowest bit went to the carry: two bytes for a letter
-            self.a.setcc(B, RDX);
+            // the lowest bit: two bytes for a letter
+            self.a.half(RAX, RDX);
             self.a.alu(CMP, false, n(i), RAX);
             self.out(AE);
             self.a.test8_i(Rm::R(RDX), 1);
@@ -2062,7 +2052,7 @@ impl Gen<'_> {
                 let r = self.place(b4, dbl, true);
                 let d = self.dst(a4, dbl, true, &[r]);
                 self.get(d, dbl, From::R(r));
-                self.a.sse(N, 1, 0x57, false, n(d), Rm::P(self.st.signs[dbl as usize]), 0);
+                self.a.flip(dbl, n(d), self.st.signs[dbl as usize]);
                 self.def(a4, dbl, d);
             }
             0x81 => {
@@ -2094,6 +2084,8 @@ impl Gen<'_> {
                 let (l, dbl) = (matches!(op, 0x88 | 0x8b), op > 0x89);
                 let r = n(self.place(b4, dbl, true));
                 self.a.sse(if dbl { PF2 } else { PF3 }, 1, 0x2c, l, RAX, r, 0);
+                // (ARM64 has the answer of Java for all of them)
+                if cfg!(target_arch = "aarch64") { return self.got(a4, l); }
                 // this is what comes out of everything that has no place in it
                 if l { self.a.movi(RCX, 1 << 63); self.a.alu(CMP, true, RAX, RCX); } else { self.a.alu_i(CMP, false, RAX, i32::MIN); }
                 let j = self.a.jcc_(E);

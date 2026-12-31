@@ -271,4 +271,32 @@ impl Asm {
         self.wrote |= 1 << d;
         true
     }
+    // ---- what the translator of Java (dj/gen.rs) says in the same words for every processor: dj/arm.rs has these, too ----
+    /// A method begins. (The way back is on the stack already.)
+    pub fn begin(&mut self) {}
+    /// Behind data. (Instructions may lie anywhere.)
+    pub fn even(&mut self) {}
+    /// The four bytes at j say how far it is from behind them to `to`.
+    pub fn link(&mut self, j: usize, to: usize) { let d = (to as i64 - j as i64 - 4) as i32; self.b[j..j + 4].copy_from_slice(&d.to_le_bytes()); }
+    /// Divide d by two; what is left goes to `odd`, of which only the lowest byte counts.
+    pub fn half(&mut self, d: u8, odd: u8) { self.shift_i(SHR, false, d, 1); self.setcc(B, odd); }
+    /// rax divided by rcx to rax, what is left to rdx
+    pub fn div(&mut self, w: bool, rem: bool) {
+        // the processor does not like the smallest number divided by -1
+        self.alu_i(CMP, w, RCX, -1);
+        let j = self.jcc8(NE);
+        if rem { self.alu(XOR, false, RDX, RDX); } else { self.g3(NEG, w, RAX); }
+        let end = self.jmp8();
+        self.to8(j);
+        self.cqo(w);
+        self.g3(IDIV, w, RCX);
+        self.to8(end);
+    }
+    /// An instruction for numbers with a point, with a constant that comes behind the code: where to say (`link`) how far that is
+    pub fn sse_k(&mut self, pre: u8, op: u8, r: u8, _wide: bool) -> usize { let a = self.here(); self.sse(pre, 1, op, false, r, P(a), 0); self.len() - 4 }
+    /// The other sign, and none, to xmm0. `sign`: where a number is that has only that
+    pub fn flip(&mut self, _dbl: bool, d: u8, sign: u64) { self.sse(N, 1, 0x57, false, d, P(sign), 0); }
+    pub fn abs(&mut self, _dbl: bool, s: u8, sign: u64) { self.sse(N, 1, 0x28, false, 0, P(sign), 0); self.sse(N, 1, 0x55, false, 0, s, 0); }
+    /// To a whole number: 8 the nearest one, 9 down, 10 up
+    pub fn round(&mut self, d: u8, s: u8, how: u8) { self.sse(P66, 3, 0x0b, false, d, s, 1); self.u8(how); }
 }

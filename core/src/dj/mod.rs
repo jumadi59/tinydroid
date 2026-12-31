@@ -12,12 +12,19 @@
 //! A call: the record in rcx, where the registers of the called method begin in rbx, and the first six arguments in registers, by their
 //! numbers: whole numbers and references in `GP`, those with a point from xmm2 on. The others are in memory, `Rec::off` behind rbx. The one who
 //! calls has written F_PREV and F_FLAGS of the new frame and F_METHOD and F_PC of his own. The way back is on the machine's stack. Who returns
-//! leaves rbx as it was, and the result in rax, whatever kind it is; all other registers are lost.
+//! leaves rbx as it was, and the result in rax, whatever kind it is; all other registers are lost. (On ARM64 other registers have these names: arm.rs.)
+#[cfg(target_arch = "aarch64")]
+mod arm;
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+mod test;
 pub mod gen;
 pub mod kept;
 mod warm;
 pub use warm::ahead;
-use crate::a64::jit::x86::*;
+#[cfg(target_arch = "x86_64")]
+use crate::a64::jit::x86::{self as mach, *};
+#[cfg(target_arch = "aarch64")]
+use arm::{self as mach, *};
 use crate::answers::{FIELD, METHOD, STATIC, TYPE};
 use crate::class::*;
 use crate::heap::*;
@@ -334,7 +341,7 @@ fn first(vm: &mut Vm) -> bool {
 impl State {
     /// The first record of all is for calls from files of what is not known yet: the interpreter makes them.
     fn lazy(&mut self) { let k = self.recs.push(Rec { code: self.st.redo, off: 12, m: NONE, x: 0, unit: NONE }); assert!(k == kept::LAZY); }
-    fn put(&mut self, at: usize, b: &[u8]) { assert!(at + b.len() <= self.s.len); unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (self.s.rw + at) as *mut u8, b.len()); } }
+    fn put(&mut self, at: usize, b: &[u8]) { assert!(at + b.len() <= self.s.len); unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (self.s.rw + at) as *mut u8, b.len()); } #[cfg(target_arch = "aarch64")] crate::a64::jit::sync(self.s.rx + at, b.len()); }
     /// How often is often enough by now?
     fn enough(&self) -> u32 { ((self.often as u64) << (self.used / self.step).min(12)).min(60_000) as u32 }
     /// Which unit is the last one that begins at this place or before it?
@@ -759,7 +766,7 @@ fn translate(vm: &mut Vm, m: MethodId, hot: bool) -> bool {
     if vm.dj.calm { j.stats.ahead += 1; } else { vm.dj.took += ns; if vm.since < vm.dj.shown + 2 * LATE { j.stats.waited = j.stats.waited.max(vm.dj.took); } }
     true
 }
-/// The code of a method, for objdump -D -b binary -m i386:x86-64, and where each instruction of the method begins in it
+/// The code of a method, for objdump -D -b binary -m i386:x86-64 (or aarch64), and where each instruction of the method begins in it
 #[cold]
 fn dump(vm: &Vm, m: MethodId, u: &gen::Made, top: usize) {
     let to = format!("{}/{}", std::env::var("TINYDROID_DEX_DUMP").unwrap_or_default(), vm.mpretty(m).replace(['/', ' '], ".") + &format!(".{}", vm.dj.j.as_ref().unwrap().units.len()));
@@ -893,6 +900,12 @@ fn guess(vm: &mut Vm, t: &Thread) {
     // is that still the code that is used?
     if u.fails > 10 && vm.methods.get(m).flags & MF_CODE != 0 && j.recs[vm.methods.get(m).nat as usize].unit == vm.dj.unit { u.fails = 0; translate(vm, m, true); }
 }
+/// Is w the way behind a call that has moved rbx by d? Then rbx is put back just before it: where that begins
+#[cfg(target_arch = "x86_64")]
+unsafe fn behind(w: u64, d: u32) -> Option<u64> {
+    let (a, b) = (((w - 7) as *const [u8; 7]).read(), ((w - 4) as *const [u8; 4]).read());
+    if a[..3] == [0x48, 0x81, 0xeb] && a[3..] == d.to_le_bytes() { Some(w - 7) } else if d < 128 && b == [0x48, 0x83, 0xeb, d as u8] { Some(w - 4) } else { None }
+}
 unsafe fn rd16_(p: u64) -> u16 { (p as *const u16).read_unaligned() }
 /// The ways back into the frames below, the outermost first, as far as they go on in code: at most `most` of them.
 fn ways(vm: &Vm, t: &Thread, most: usize, out: &mut [std::mem::MaybeUninit<u64>]) -> usize {
@@ -904,10 +917,8 @@ fn ways(vm: &Vm, t: &Thread, most: usize, out: &mut [std::mem::MaybeUninit<u64>]
         let x = vm.mth(m);
         if x.flags & MF_CODE == 0 || kept::asleep(vm, x) { break; }
         let Some(w) = way(vm, m, *t.w(p + F_PC) + 3) else { break };
-        // it is the way behind a call if rbx is put back just before it
-        let d = (fp - p) * 4;
-        let (a, b) = unsafe { (((w - 7) as *const [u8; 7]).read(), ((w - 4) as *const [u8; 4]).read()) };
-        out[n].write(if a[..3] == [0x48, 0x81, 0xeb] && a[3..] == d.to_le_bytes() { w - 7 } else if d < 128 && b == [0x48, 0x83, 0xeb, d as u8] { w - 4 } else { break });
+        let Some(w) = (unsafe { behind(w, (fp - p) * 4) }) else { break };
+        out[n].write(w);
         n += 1;
         fp = p;
     }
@@ -917,7 +928,11 @@ fn ways(vm: &Vm, t: &Thread, most: usize, out: &mut [std::mem::MaybeUninit<u64>]
 
 /// Run translated code, and what it asks for, until the thread needs something else.
 fn code(vm: &mut Vm, t: &mut Thread, mut to: u64, budget: &mut i32) -> Stop {
-    let enter: extern "sysv64" fn(*mut Vm, u64, u64, u64, *const u64, u64) -> u64 = unsafe { std::mem::transmute(vm.dj.j.as_ref().unwrap().st.enter as usize) };
+    #[cfg(target_arch = "x86_64")]
+    type Enter = extern "sysv64" fn(*mut Vm, u64, u64, u64, *const u64, u64) -> u64;
+    #[cfg(target_arch = "aarch64")]
+    type Enter = extern "C" fn(*mut Vm, u64, u64, u64, *const u64, u64) -> u64;
+    let enter: Enter = unsafe { std::mem::transmute(vm.dj.j.as_ref().unwrap().st.enter as usize) };
     // (not cleared: `ways` says how many of them it has written)
     let (mut below, mut deep) = (std::mem::MaybeUninit::<[u64; 32]>::uninit(), 0);
     loop {
@@ -1076,8 +1091,24 @@ fn again(vm: &mut Vm, m: MethodId) {
 // ---- functions that code calls ----
 #[repr(C)]
 struct Pair(u64, u64);
+const OF_ARRAY: u32 = 1 << 31;
+const K1: u32 = 0x9e37_79b1;
+const K2: u32 = 0x85eb_ca6b;
+/// The thread, as others want to see it while a function does what a call wants: the caller is on top.
+unsafe fn caller(vm: &mut Vm, regs: u64) -> &'static mut Thread {
+    let t = &mut *(vm.dj.t as *mut Thread);
+    t.sp = ((regs - t.stack as u64) / 4) as u32 - HDR;
+    t.fp = t.sp - *t.w(t.sp + F_PREV);
+    t
+}
+/// Functions that code calls get their arguments as it is usual on Unix, on Windows, too, or as the processor has it.
+macro_rules! called { ($($(#[$d:meta])* fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? $b:block)*) => { $(
+    $(#[$d])* #[cfg(target_arch = "x86_64")] extern "sysv64" fn $n($($a: $t),*) $(-> $r)? $b
+    $(#[$d])* #[cfg(target_arch = "aarch64")] extern "C" fn $n($($a: $t),*) $(-> $r)? $b
+)* } }
+called! {
 /// Room for the frames of a method and of those that it calls: more of it. Where its registers are now; 0: there is no more
-extern "sysv64" fn grow(vm: *mut Vm, regs: u64, rec: *const Rec) -> u64 {
+fn grow(vm: *mut Vm, regs: u64, rec: *const Rec) -> u64 {
     unsafe {
         let vm = &mut *vm;
         let t = &mut *(vm.dj.t as *mut Thread);
@@ -1089,15 +1120,8 @@ extern "sysv64" fn grow(vm: *mut Vm, regs: u64, rec: *const Rec) -> u64 {
         regs - old + t.stack as u64
     }
 }
-/// The thread, as others want to see it while a function does what a call wants: the caller is on top.
-unsafe fn caller(vm: &mut Vm, regs: u64) -> &'static mut Thread {
-    let t = &mut *(vm.dj.t as *mut Thread);
-    t.sp = ((regs - t.stack as u64) / 4) as u32 - HDR;
-    t.fp = t.sp - *t.w(t.sp + F_PREV);
-    t
-}
 /// A native method; its arguments are 12 bytes behind `regs`. The second result is 0, or why code has to be left.
-extern "sysv64" fn native(vm: *mut Vm, rec: *const Rec, regs: u64) -> Pair {
+fn native(vm: *mut Vm, rec: *const Rec, regs: u64) -> Pair {
     unsafe {
         let vm = &mut *vm;
         let t = caller(vm, regs);
@@ -1137,7 +1161,7 @@ extern "sysv64" fn native(vm: *mut Vm, rec: *const Rec, regs: u64) -> Pair {
     }
 }
 /// The same for a call that did not know that it leads to a native method: the arguments are in registers.
-extern "sysv64" fn nativev(vm: *mut Vm, rec: *const Rec, regs: u64) -> Pair {
+fn nativev(vm: *mut Vm, rec: *const Rec, regs: u64) -> Pair {
     unsafe {
         let v = &mut *vm;
         let mut w = Words::uninit();
@@ -1147,21 +1171,21 @@ extern "sysv64" fn nativev(vm: *mut Vm, rec: *const Rec, regs: u64) -> Pair {
     }
 }
 /// A native method that is a leaf, or nearly: nobody else can look meanwhile. The second result: it fails, or wants something, and has to be called again as others are.
-extern "sysv64" fn leaf(vm: *mut Vm, f: NativeFn, args: *const u32) -> Pair { match f(unsafe { &mut *vm }, crate::vm::A(args)) { Ok(v) => Pair(v, 0), Err(_) => Pair(0, 1) } }
-extern "sysv64" fn leafq(vm: *mut Vm, f: NativeFn, args: *const u32) -> Pair { let vm = unsafe { &mut *vm }; match f(vm, crate::vm::A(args)) { Ok(v) => Pair(v, (vm.late() as u64) << 32), Err(_) => Pair(0, 1) } }
-extern "sysv64" fn hash(vm: *mut Vm, s: u32) -> u32 { let vm = unsafe { &mut *vm }; let h = vm.str_hash(s); vm.heap.w32(s, vm.heap.str_count_off + 4, h); h }
+fn leaf(vm: *mut Vm, f: NativeFn, args: *const u32) -> Pair { match f(unsafe { &mut *vm }, crate::vm::A(args)) { Ok(v) => Pair(v, 0), Err(_) => Pair(0, 1) } }
+fn leafq(vm: *mut Vm, f: NativeFn, args: *const u32) -> Pair { let vm = unsafe { &mut *vm }; match f(vm, crate::vm::A(args)) { Ok(v) => Pair(v, (vm.late() as u64) << 32), Err(_) => Pair(0, 1) } }
+fn hash(vm: *mut Vm, s: u32) -> u32 { let vm = unsafe { &mut *vm }; let h = vm.str_hash(s); vm.heap.w32(s, vm.heap.str_count_off + 4, h); h }
 /// 0: somebody else has it
-extern "sysv64" fn lock(vm: *mut Vm, o: u32) -> u32 { let vm = unsafe { &mut *vm }; let id = unsafe { (*(vm.dj.t as *const Thread)).id }; vm.lock(id, o) as u32 }
+fn lock(vm: *mut Vm, o: u32) -> u32 { let vm = unsafe { &mut *vm }; let id = unsafe { (*(vm.dj.t as *const Thread)).id }; vm.lock(id, o) as u32 }
 /// 0: it was not ours
-extern "sysv64" fn unlock(vm: *mut Vm, o: u32) -> u32 { let vm = unsafe { &mut *vm }; let id = unsafe { (*(vm.dj.t as *const Thread)).id }; vm.unlock(id, o) as u32 }
-extern "sysv64" fn isa(vm: *mut Vm, c: u32, t: u32) -> u32 { if t == NONE { return 0; } unsafe { &mut *vm }.instance_of(c, t) as u32 }
+fn unlock(vm: *mut Vm, o: u32) -> u32 { let vm = unsafe { &mut *vm }; let id = unsafe { (*(vm.dj.t as *const Thread)).id }; vm.unlock(id, o) as u32 }
+fn isa(vm: *mut Vm, c: u32, t: u32) -> u32 { if t == NONE { return 0; } unsafe { &mut *vm }.instance_of(c, t) as u32 }
 /// A static field at this place has got a reference.
-extern "sysv64" fn dirty(vm: *mut Vm, at: u32) { unsafe { &mut *vm }.slots.wrote(at) }
-extern "sysv64" fn obj(vm: *mut Vm, c: u32) -> u32 { unsafe { &mut *vm }.heap.new_obj(c) }
+fn dirty(vm: *mut Vm, at: u32) { unsafe { &mut *vm }.slots.wrote(at) }
+fn obj(vm: *mut Vm, c: u32) -> u32 { unsafe { &mut *vm }.heap.new_obj(c) }
 /// An array. 0: the interpreter has to say what is wrong.
-extern "sysv64" fn arr(vm: *mut Vm, c: u32, n: u32) -> u32 { let h = unsafe { &mut (*vm).heap }; if n as i32 >= 0 && h.fits(c, n) { h.new_arr(c, n) } else { 0 } }
+fn arr(vm: *mut Vm, c: u32, n: u32) -> u32 { let h = unsafe { &mut (*vm).heap }; if n as i32 >= 0 && h.fits(c, n) { h.new_arr(c, n) } else { 0 } }
 /// May v be an element of a? 0: no. This place in the code knows both classes from now on.
-extern "sysv64" fn fits(vm: *mut Vm, a: u32, v: u32, site: u32) -> u32 {
+fn fits(vm: *mut Vm, a: u32, v: u32, site: u32) -> u32 {
     let vm = unsafe { &mut *vm };
     let (ac, vc) = (vm.heap.class_of(a), vm.heap.class_of(v));
     let e = vm.cls(ac).elem();
@@ -1172,11 +1196,8 @@ extern "sysv64" fn fits(vm: *mut Vm, a: u32, v: u32, site: u32) -> u32 {
     j.many[(ac.wrapping_mul(K1) ^ vc.wrapping_mul(K2)) as usize >> 22] = [ac | OF_ARRAY, vc, 0, 0];
     1
 }
-const OF_ARRAY: u32 = 1 << 31;
-const K1: u32 = 0x9e37_79b1;
-const K2: u32 = 0x85eb_ca6b;
 /// Another class than the first one at a call: which method does it have?
-extern "sysv64" fn miss(vm: *mut Vm, class: u32, m: u32, site: u32) -> u64 {
+fn miss(vm: *mut Vm, class: u32, m: u32, site: u32) -> u64 {
     let vm = unsafe { &mut *vm };
     // code from a file does not know the method yet: the interpreter makes this call
     if m == NONE { return vm.dj.recs + (kept::LAZY * REC) as u64; }
@@ -1197,7 +1218,7 @@ extern "sysv64" fn miss(vm: *mut Vm, class: u32, m: u32, site: u32) -> u64 {
     vm.dj.recs + (r * REC) as u64
 }
 /// One instruction that has no translation or was not resolved. 0: done; otherwise why code has to be left, and `land` will find that, too.
-extern "sysv64" fn one(vm: *mut Vm, r: *mut u32, pc: u32) -> u64 {
+fn one(vm: *mut Vm, r: *mut u32, pc: u32) -> u64 {
     unsafe {
         let vm = &mut *vm;
         let (sp, t) = (vm.dj.sp, vm.dj.t);
@@ -1206,6 +1227,7 @@ extern "sysv64" fn one(vm: *mut Vm, r: *mut u32, pc: u32) -> u64 {
         vm.dj.why = w as u32;
         w
     }
+}
 }
 unsafe fn instruction(vm: &mut Vm, r: *mut u32, pc: u32) -> u64 {
     {
@@ -1322,6 +1344,7 @@ unsafe fn instruction(vm: &mut Vm, r: *mut u32, pc: u32) -> u64 {
 ///
 /// Registers: rbx the registers of the method, r13 the Java heap, r14 what is left of the slice, r15 the `Vm`. rax, rcx, rdx, xmm0 and xmm1 are for a
 /// moment, all others hold values.
+#[cfg(target_arch = "x86_64")]
 fn stubs(rx: u64, count: u32, data: u32) -> (Vec<u8>, Stubs) {
     let mut a = Asm::new(rx, false, false);
     let mut s = Stubs { bmi: is_x86_feature_detected!("bmi2"), sse4: is_x86_feature_detected!("sse4.1"), signs: [rx, rx + 16], ..Default::default() };

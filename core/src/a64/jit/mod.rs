@@ -8,20 +8,33 @@
 //! The memory for the code is there twice, once to write and once to execute; nobody may do both
 //! in the same place. The host provides it. Without it, and in the browser, everything is
 //! interpreted as before.
+#[cfg(not(target_arch = "x86_64"))]
+pub mod arm;
+#[cfg(target_arch = "x86_64")]
 pub mod gen;
 pub mod info;
+#[cfg(target_arch = "x86_64")]
 pub mod vec;
+#[cfg(target_arch = "x86_64")]
 pub mod x86;
 #[cfg(test)]
 pub(crate) mod test;
 use super::cpu::*;
-use super::trap::{self, Regs};
+use super::trap;
+#[cfg(target_arch = "x86_64")]
+use super::trap::Regs;
+#[cfg(not(target_arch = "x86_64"))]
+use arm::*;
+#[cfg(not(target_arch = "x86_64"))]
+pub use arm::{fault, sync};
+#[cfg(target_arch = "x86_64")]
 use gen::*;
 use std::collections::HashMap;
 use std::mem::offset_of;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, MutexGuard, TryLockError};
+#[cfg(target_arch = "x86_64")]
 use x86::*;
 
 /// Memory for code: `rw` and `rx` show the same bytes. `drop` takes the pages in a range of `rw` out of our memory
@@ -54,6 +67,7 @@ struct Notes<'a> { b: &'a [u8], p: usize }
 impl Notes<'_> {
     fn num(&mut self) -> u64 { let (mut v, mut s) = (0u64, 0); loop { let x = self.b[self.p] as u64; self.p += 1; v |= (x & 127) << s; if x < 128 { return v; } s += 7; } }
 }
+#[cfg(target_arch = "x86_64")]
 const REGS: usize = HOSTS.len() + VHOSTS.len();
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Stats { pub units: u64, pub ins: u64, pub bytes: u64, pub flushes: u64, pub gone: u64, pub trips: u64, pub looks: u64, pub ends: u64, pub stops: u64, pub links: u64, pub traps: u64, pub faults: u64, pub ns: u64, pub walked: u64, pub entries: u64, pub parts: u64, pub ago: u64 }
@@ -274,13 +288,16 @@ pub fn report() -> String { jit().map_or("jit: off".into(), |j| j.report()) }
 pub fn jit() -> Option<&'static mut Jit> { unsafe { J.as_deref_mut() } }
 #[inline(always)]
 pub fn on() -> bool { match unsafe { ON } { 2 => true, 1 => false, _ => first() } }
+#[cfg(target_arch = "x86_64")]
 pub fn has_aes() -> bool { std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("pclmulqdq") }
 
 /// The host has memory for code. `less`: do not use what this processor has beyond x86-64-v2 (for tests).
 pub fn provide(s: Space, less: bool) {
-    use std::arch::is_x86_feature_detected as f;
-    let v3 = !less && f!("avx2") && f!("bmi1") && f!("bmi2") && f!("lzcnt");
-    let mut j = Box::new(Jit { s, all_of: s.len, top: 0, free: s.len, high: 0, st: Stubs::default(), tabs: [Tab::new(), Tab::new()], near: (0..HANDS).map(|_| [vec![], vec![]]).collect(), old: vec![], slots: COUNTS, regions: vec![], split: 0, turned: None, press: 0, notes: vec![], has: (v3, v3, v3 && f!("fma")), traps: s.traps, touched: 0, often: OFTEN, step: STEP, all: false, greedy: false, stats: Stats::default(), slow: Default::default(), odd: HashMap::new(), calm: None, more: false });
+    #[cfg(target_arch = "x86_64")]
+    let has = { use std::arch::is_x86_feature_detected as f; let v3 = !less && f!("avx2") && f!("bmi1") && f!("bmi2") && f!("lzcnt"); (v3, v3, v3 && f!("fma")) };
+    #[cfg(not(target_arch = "x86_64"))]
+    let has = { let _ = less; (false, false, false) };
+    let mut j = Box::new(Jit { s, all_of: s.len, top: 0, free: s.len, high: 0, st: Stubs::default(), tabs: [Tab::new(), Tab::new()], near: (0..HANDS).map(|_| [vec![], vec![]]).collect(), old: vec![], slots: COUNTS, regions: vec![], split: 0, turned: None, press: 0, notes: vec![], has, traps: s.traps, touched: 0, often: OFTEN, step: STEP, all: false, greedy: false, stats: Stats::default(), slow: Default::default(), odd: HashMap::new(), calm: None, more: false });
     j.stubs();
     if j.all_of > USUAL { j.room(unsafe { GAME }); }
     unsafe { J = Some(j); ON = 2; }
@@ -294,9 +311,12 @@ pub fn game(on: bool) { unsafe { GAME = on; } if let Some(j) = jit() { j.room(on
 pub fn off() { unsafe { ON = 1; } }
 pub fn again() { unsafe { if J.is_some() { ON = 2; } } }
 
+#[cfg(target_arch = "x86_64")]
 fn field(o: usize) -> Mem { at(RBP, o as i32 - BIAS) }
 /// What the processor does with numbers inside of translated code: `invalid` is not masked, so that we hear of it
+#[cfg(target_arch = "x86_64")]
 const QUICK: u32 = 0x1f00;
+#[cfg(target_arch = "x86_64")]
 const PLAIN: u32 = 0x1f80;
 
 /// What the translator may know about the program: what is there, and what has been reached at least `least` times
@@ -351,8 +371,14 @@ impl Jit {
     /// Everybody may know where the tables are now.
     fn publish(&self) { for (t, p) in self.tabs.iter().zip(&ALL.tabs) { p.store(if t.t.is_empty() { null_mut() } else { t.t.as_ptr() as *mut u64 }, Release); } }
     fn rx(&self, at: usize) -> u64 { (self.s.rx + at) as u64 }
-    fn put(&mut self, at: usize, b: &[u8]) { assert!(at + b.len() <= self.s.len); unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (self.s.rw + at) as *mut u8, b.len()); } }
+    fn put(&mut self, at: usize, b: &[u8]) {
+        assert!(at + b.len() <= self.s.len);
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (self.s.rw + at) as *mut u8, b.len()); }
+        #[cfg(not(target_arch = "x86_64"))]
+        sync(self.s.rx + at, b.len());
+    }
     /// Code and constants that are there once
+    #[cfg(target_arch = "x86_64")]
     fn stubs(&mut self) {
         let pool = vec::pool();
         let mut b: Vec<u8> = vec![];
@@ -466,15 +492,45 @@ impl Jit {
         self.top = FIXED;
         (self.s.drop)(0, FIXED, false);
     }
-    /// The jump or call at `at` leads somewhere else from now on. Its five bytes lie in one word (Gen::leave), and that is written at once: another
+    /// The call that returns to `site` becomes a jump to `to`. Its five bytes lie in one word (Gen::leave), and that is written at once: another
     /// thread that runs there sees the old or the new one.
-    fn patch(&mut self, at: usize, op: u8, d: i32) {
+    #[cfg(target_arch = "x86_64")]
+    fn link(&mut self, site: usize, to: u64) {
+        let (at, op, d) = (site - 5, 0xe9u8, to.wrapping_sub(self.rx(site)) as i32);
         let (w, k) = ((self.s.rw + at) & !7, (at & 7) * 8);
         let m = 0xff_ffff_ffffu64 << k;
         let v = (op as u64 | (d as u32 as u64) << 8) << k;
         let w = unsafe { &*(w as *const std::sync::atomic::AtomicU64) };
         let old = w.load(std::sync::atomic::Ordering::Relaxed);
         w.store(old & !m | v, std::sync::atomic::Ordering::Release);
+    }
+    /// The way out with this site leads nowhere any more, if it leads to one of those that go.
+    #[cfg(target_arch = "x86_64")]
+    fn cut(&mut self, site: usize, is: &dyn Fn(u32) -> bool) {
+        // reading is for the other side: every page that is touched here counts twice
+        let (p, w) = (self.s.rx + site - 5, self.s.rw + site - 5);
+        unsafe {
+            if *(p as *const u8) != 0xe9 { return; }
+            let here = self.rx(site);
+            let to = here.wrapping_add((((p + 1) as *const i32).read_unaligned()) as i64 as u64);
+            if is(to.wrapping_sub(self.s.rx as u64) as u32) { *(w as *mut u8) = 0xe8; ((w + 1) as *mut i32).write_unaligned(self.st.miss.wrapping_sub(here) as i32); }
+        }
+    }
+    /// What is written down about a unit besides its ways out
+    #[cfg(target_arch = "x86_64")]
+    fn note(&mut self, u: &Unit) {
+        let b = &mut self.notes;
+        num(b, u.traps.len() as u64);
+        let (mut p, mut q, mut m) = (0u32, 0i64, 0u32);
+        for t in &u.traps {
+            let k = (t.pc.wrapping_sub(u.lo) / 4) as i64;
+            let d = k - q;
+            num(b, (t.at - p) as u64);
+            num(b, ((d << 1 ^ d >> 63) as u64) << 4 | ((t.dirty != m) as u64) << 3 | t.fl as u64);
+            if t.dirty != m { num(b, t.dirty as u64); m = t.dirty; }
+            p = t.at;
+            q = k;
+        }
     }
     /// Something was written. What is in memory twice counts twice, so the side for writing goes away now and then.
     fn touch(&mut self) { self.touched += 1; if self.touched >= 32 { self.touched = 0; (self.s.drop)(0, self.held(), false); } }
@@ -552,25 +608,18 @@ impl Jit {
         let b = &mut self.notes;
         let note = b.len() as u32;
         if b.capacity() - b.len() < 4096 { b.reserve_exact(64 << 10); }
-        let of = |m: &[u8; 32], h: &u8| m.iter().position(|x| x == h).unwrap_or(255) as u8;
-        b.extend(HOSTS.iter().map(|h| of(&u.map, h)));
-        b.extend(VHOSTS.iter().map(|h| of(&u.vmap, h)));
+        #[cfg(target_arch = "x86_64")]
+        {
+            let of = |m: &[u8; 32], h: &u8| m.iter().position(|x| x == h).unwrap_or(255) as u8;
+            b.extend(HOSTS.iter().map(|h| of(&u.map, h)));
+            b.extend(VHOSTS.iter().map(|h| of(&u.vmap, h)));
+        }
         num(b, u.outs.len() as u64);
         debug_assert!(u.hi - u.lo < 1 << 32);
         let mut p = 0;
         for o in &u.outs { num(b, (*o - p) as u64); p = *o; }
-        num(b, u.traps.len() as u64);
-        let (mut p, mut q, mut m) = (0u32, 0i64, 0u32);
-        for t in &u.traps {
-            let k = (t.pc.wrapping_sub(u.lo) / 4) as i64;
-            let d = k - q;
-            num(b, (t.at - p) as u64);
-            num(b, ((d << 1 ^ d >> 63) as u64) << 4 | ((t.dirty != m) as u64) << 3 | t.fl as u64);
-            if t.dirty != m { num(b, t.dirty as u64); m = t.dirty; }
-            p = t.at;
-            q = k;
-        }
-        let notes = (b.len() - note as usize) as u16;
+        self.note(&u);
+        let notes = (self.notes.len() - note as usize) as u16;
         for (g, o) in &u.entries {
             self.tabs[careful as usize].enter(*g, at as u32 + *o, &mut self.old);
             for o in &OWN { let t = o.counts.load(Relaxed); if !t.is_null() { unsafe { count_set(t, self.slots - 1, count_key(*g, careful), 0); } } }
@@ -620,21 +669,12 @@ impl Jit {
         self.old.clear();
         for t in self.tabs.iter_mut() { t.retain(|h| !is(h)); }
         self.publish();
-        let miss = self.st.miss;
-        for r in self.regions.iter().filter(|r| !r.dead) {
-            let mut n = Notes { b: &self.notes, p: r.note as usize + REGS };
-            let mut o = 0;
-            for _ in 0..n.num() {
-                o += n.num() as usize;
-                // reading is for the other side: every page that is touched here counts twice
-                let (p, w) = (self.s.rx + r.at as usize + o - 5, self.s.rw + r.at as usize + o - 5);
-                unsafe {
-                    if *(p as *const u8) != 0xe9 { continue; }
-                    let here = self.s.rx as u64 + (r.at as usize + o) as u64;
-                    let to = here.wrapping_add((((p + 1) as *const i32).read_unaligned()) as i64 as u64);
-                    if is(to.wrapping_sub(self.s.rx as u64) as u32) { *(w as *mut u8) = 0xe8; ((w + 1) as *mut i32).write_unaligned(miss.wrapping_sub(here) as i32); }
-                }
-            }
+        for k in 0..self.regions.len() {
+            let (dead, at, note) = { let r = &self.regions[k]; (r.dead, r.at as usize, r.note as usize) };
+            if dead { continue; }
+            let (mut p, mut o) = (note + REGS, 0);
+            let mut num = |j: &Jit| { let mut n = Notes { b: &j.notes, p }; let v = n.num(); p = n.p; v };
+            for _ in 0..num(self) { o += num(self) as usize; self.cut(at + o, &is); }
         }
         // the places of dead units are used again when it is their turn; what was written down about them goes when there is much of it
         self.split -= self.regions[..self.split].iter().filter(|r| r.dead).count();
@@ -677,8 +717,11 @@ fn class(i: u32) -> String { format!("{:08x}", if i >> 25 & 7 == 7 { if i >> 24 
 
 /// Tests count instructions and not time.
 pub(crate) static mut EXACT: bool = false;
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn slow(c: *mut Cpu, pc: u64) -> u64 { step(c, pc) }
 /// Called by translated code: one instruction that has no translation. Not 0 if something came up.
-extern "sysv64" fn slow(c: *mut Cpu, pc: u64) -> u64 {
+#[inline(always)]
+fn step(c: *mut Cpu, pc: u64) -> u64 {
     let c = unsafe { &mut *c };
     let i = unsafe { *(pc as usize as *const u32) };
     c.flags_in();
@@ -691,6 +734,7 @@ extern "sysv64" fn slow(c: *mut Cpu, pc: u64) -> u64 {
     if unsafe { !EXACT } { c.left -= 30; }
     c.stop.is_some() as u64
 }
+#[cfg(target_arch = "x86_64")]
 impl Cpu {
     /// Flags from where translated code keeps them, and back
     #[inline] fn flags_in(&mut self) { let f = self.jf; self.n = f >> 15 & 1 != 0; self.z = f >> 14 & 1 != 0; self.c = f >> 8 & 1 == 0; self.vf = f & 1 != 0; }
@@ -723,15 +767,18 @@ pub fn run(c: &mut Cpu, n: u32) -> (Stop, u32) {
     c.busy = 0;
     c.left = n as i32;
     let used = |c: &Cpu| (n as i64 - c.left as i64).max(1) as u32;
+    #[cfg(target_arch = "x86_64")]
     let enter: extern "sysv64" fn(*mut Cpu, u64) -> u64 = unsafe { std::mem::transmute(j.st.enter as usize) };
+    #[cfg(not(target_arch = "x86_64"))]
+    let enter: extern "C" fn(*mut Cpu, u64) -> u64 = unsafe { std::mem::transmute(j.st.enter as usize) };
     // a way out that leads to where we go on, and when that was
     let mut link: Option<(usize, u32)> = None;
     // tests count exactly
     let (one, work) = if j.all { (1, 0) } else { (10, 1000) };
     loop {
         if c.left <= 0 { return (Stop::Budget, used(c)); }
-        // other ways to handle numbers than the usual one are for code that looks after them
-        let careful = c.fpcr & 0x07ff_9f00 != 0;
+        // other ways to handle numbers than the usual one are for code that looks after them (an Arm does that itself)
+        let careful = cfg!(target_arch = "x86_64") && c.fpcr & 0x07ff_9f00 != 0;
         let kind = careful as usize;
         // Whoever says that he is inside before he looks at the gate finds it open or is seen, and until he is out nothing goes away that he may look into.
         own.inside.store(c, if crowd { SeqCst } else { Relaxed });
@@ -805,13 +852,15 @@ pub fn run(c: &mut Cpu, n: u32) -> (Stop, u32) {
             let _held = lock();
             // (and so is what we have found)
             if when != ALL.era.load(Relaxed) { continue; }
-            j.patch(at - 5, 0xe9, to.wrapping_sub(j.s.rx as u64 + at as u64) as i32);
+            j.link(at, to);
             j.stats.links += 1;
             j.touch();
             own.inside.store(c, SeqCst);
         }
-        c.mx0 = PLAIN;
-        c.mx = if careful { mxcsr(c.fpcr) } else if j.traps { QUICK } else { PLAIN };
+        #[cfg(target_arch = "x86_64")]
+        { c.mx0 = PLAIN; c.mx = if careful { mxcsr(c.fpcr) } else if j.traps { QUICK } else { PLAIN }; }
+        #[cfg(not(target_arch = "x86_64"))]
+        { c.mx = numbers(c.fpcr); }
         c.flags_out();
         let (from, had) = (c.pc, c.left);
         let r = enter(c, to);
@@ -850,10 +899,26 @@ pub fn run(c: &mut Cpu, n: u32) -> (Stop, u32) {
 /// A fault inside of translated code, whose state is in `Cpu` now: do that instruction again.
 const REDO: u64 = 6;
 /// How the guest wants numbers to be handled, in the words of this machine
+#[cfg(target_arch = "x86_64")]
 fn mxcsr(f: u32) -> u32 { PLAIN | [0, 2, 1, 3][(f >> 22 & 3) as usize] << 13 | if f >> 24 & 1 != 0 { 0x8040 } else { 0 } }
 
+/// The lock for whoever has fallen in translated code. Another hand may be adding a unit; who runs translated code never has the lock. But whoever has it
+/// may be waiting until nobody runs any (`Alone`), which this one does: then nothing changes until we are out.
+fn hold() -> Option<MutexGuard<'static, ()>> {
+    if !many() { return None; }
+    let mut n = 0u32;
+    loop {
+        if ALL.gate.load(SeqCst) { return None; }
+        match LOCK.0.try_lock() {
+            Ok(g) => return Some(g),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => { n += 1; if n < 200 { std::hint::spin_loop(); } else { std::thread::yield_now(); } }
+        }
+    }
+}
 /// Nobody could help with a fault: if it happened in translated code, bring the registers of the guest to where they
 /// belong and leave.
+#[cfg(target_arch = "x86_64")]
 pub fn fault(r: &mut Regs) -> bool {
     let c = OWN[me()].inside.load(Relaxed);
     if c.is_null() { return false; }
@@ -872,19 +937,7 @@ pub fn fault(r: &mut Regs) -> bool {
         r.flags &= !0x400;
         return true;
     }
-    // Another hand may be adding a unit; who runs translated code never has the lock. But whoever has it may be waiting until nobody runs any (`Alone`),
-    // which this one does: then nothing changes until we are out.
-    let _own = if !many() { None } else {
-        let mut n = 0u32;
-        loop {
-            if ALL.gate.load(SeqCst) { break None; }
-            match LOCK.0.try_lock() {
-                Ok(g) => break Some(g),
-                Err(TryLockError::Poisoned(e)) => break Some(e.into_inner()),
-                Err(TryLockError::WouldBlock) => { n += 1; if n < 200 { std::hint::spin_loop(); } else { std::thread::yield_now(); } }
-            }
-        }
-    };
+    let _own = hold();
     let Some(k) = j.region(at) else { return false };
     let u = &j.regions[k];
     let off = at as u32 - u.at;

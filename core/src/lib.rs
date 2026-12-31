@@ -16,7 +16,7 @@ pub mod class;
 pub mod collate;
 pub mod crypto;
 pub mod dex;
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 pub mod dj;
 pub mod fw;
 pub mod gfx;

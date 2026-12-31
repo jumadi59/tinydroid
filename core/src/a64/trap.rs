@@ -11,11 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// Registers at the place of a fault, those for numbers in the order that the processor gives them.
 #[cfg(target_arch = "x86_64")]
 pub struct Regs { pub gp: [u64; 16], pub ip: u64, pub flags: u64, pub xmm: *const [u64; 2] }
-#[cfg(target_arch = "x86_64")]
+/// The same on an Arm, where whoever handles the fault has them, not copies
+#[cfg(all(jit, not(target_arch = "x86_64")))]
+pub struct Regs<'a> { pub x: &'a mut [u64; 31], pub sp: &'a mut u64, pub pc: &'a mut u64, pub nzcv: u32, pub v: *const [[u64; 2]; 32] }
+#[cfg(jit)]
 use super::jit::{me, HANDS};
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(jit))]
 const HANDS: usize = 1;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(jit))]
 fn me() -> usize { 0 }
 /// A place of its own for each thread that runs native code: its number as a hand. Tests run side by side, each one with a first hand of its own.
 #[cfg(not(test))]
@@ -258,6 +261,8 @@ pub fn fault(r: &mut Regs, a: u64) -> bool {
     r.flags &= !0x400;
     true
 }
+#[cfg(all(jit, not(target_arch = "x86_64")))]
+pub fn fault(r: &mut Regs, a: u64) -> bool { if super::jit::fault(r) { AT[mine()].store(a, Relaxed); return true; } fault_a64(r.sp, r.pc, &mut r.x[0], a) }
 #[cfg(all(unix, target_arch = "aarch64"))]
 pub fn fault_a64(sp: &mut u64, pc: &mut u64, x0: &mut u64, a: u64) -> bool {
     let me = mine();

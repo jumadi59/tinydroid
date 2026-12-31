@@ -12,7 +12,7 @@ This document explains the ideas and says in which files they are. [Building](bu
 |---|---|
 | `core/src/interp.rs`, `vm.rs`, `class.rs`, `dex.rs` | virtual machine for DEX code, threads and their scheduler |
 | `core/src/heap.rs`, `steps.rs`, `seeds.rs`, `visits.rs`, `moves.rs` | Java heap and garbage collector |
-| `core/src/dj/` | translator from DEX to x86-64 |
+| `core/src/dj/` | translator from DEX to x86-64 and ARM64 |
 | `core/src/a64/` | ARM64: interpreter, translator (`jit/`), system calls (`proc.rs`), functions of libc in Rust (`hle.rs`), `malloc` (`blocks.rs`), JNI |
 | `core/src/hands.rs` | more processor cores for native code |
 | `core/src/fw/` | native side of the framework: `view.rs` screen, `pulse.rs` time of the frames, `input.rs`, `text.rs`, `res.rs`, `audio.rs`, `os.rs` |
@@ -64,7 +64,7 @@ Which registers of a frame hold references is worked out when the garbage collec
 
 ### The translator
 
-All Java code starts in the interpreter (`interp.rs`). On x86-64, methods that do a lot of work are translated to machine code (`core/src/dj/`: `mod.rs` runs, counts, enters and leaves, `gen.rs` generates code). One rule holds everywhere: the result is the same as that of the interpreter, bit for bit, and what cannot be translated is left to it.
+All Java code starts in the interpreter (`interp.rs`). On x86-64 and on Apple Silicon, methods that do a lot of work are translated to machine code (`core/src/dj/`: `mod.rs` runs, counts, enters and leaves, `gen.rs` generates code). `gen.rs` is the same for both: it asks an assembler for instructions, which is `a64/jit/x86.rs` or `dj/arm.rs`. The latter gives the registers and conditions of an x86-64 their place on an Arm. One rule holds everywhere: the result is the same as that of the interpreter, bit for bit, and what cannot be translated is left to it.
 
 - Finding hot methods costs nothing for each call. The interpreter works in portions of 2000 units, and whoever is working when a portion ends is noted. The translator starts only when the interpreter was busy for a tenth of a second within one second, so small apps never carry its memory. The threshold doubles with every 384 KB of code, up to a limit of 4 MB (`dj::room`; games get more).
 - The frame remains that of the interpreter, the values do not. As long as nobody else can look, values stay in 8 integer and 14 floating-point registers, across blocks and loops. An exit is one call followed by four bytes: which instruction, why, and where the list of values is that are not in the frame yet. `land` writes them there. So exceptions, the garbage collector, stack traces and thread switches need to know nothing about translated code.
@@ -79,7 +79,7 @@ All Java code starts in the interpreter (`interp.rs`). On x86-64, methods that d
 Two things are kept for the next start:
 
 - Which methods were worth translating (`dj/warm.rs`, in `data/system/warm-<hash>` and `warm`), four bytes for each. At the next start they are translated in the pauses, at most 1.5 ms at a time. Without such a list the `baseline.prof` that many APKs contain is used.
-- For apps with a lot of Java, the machine code itself (`dj/kept.rs`, in `data/system/code-<hash>.<n>`; that of the platform in `code-android.0`, which all apps share). It is made while nobody touches the app, and mapped at the next start. It contains no address of this process. The key is the program, the processor and all DEX files. `TINYDROID_KEPT=0` turns it off.
+- For apps with a lot of Java, the machine code itself (`dj/kept.rs`, in `data/system/code-<hash>.<n>`; that of the platform in `code-android.0`, which all apps share). It is made while nobody touches the app, and mapped at the next start. Only on x86-64: Apple Silicon does not run code from a file that nobody has signed. It contains no address of this process. The key is the program, the processor and all DEX files. `TINYDROID_KEPT=0` turns it off.
 
 Apps do not see any of these files.
 
@@ -102,12 +102,13 @@ To find mistakes, a development build knows these variables:
 
 ### Interpreter and translator
 
-All code starts in the interpreter (`cpu.rs`, `simd.rs`, `fast.rs`). In a browser and on processors other than x86-64 it stays there. On x86-64, what runs often is translated (`core/src/a64/jit/`):
+All code starts in the interpreter (`cpu.rs`, `simd.rs`, `fast.rs`). In a browser and on Linux with an ARM64 processor it stays there. On x86-64 and on Apple Silicon, what runs often is translated (`core/src/a64/jit/`):
 
 - A unit is a group of blocks that have been passed through before, at most 384 instructions, so that a loop does not leave the processor registers. Condition flags are computed only if somebody reads them. Targets that are known only at run time are looked up in a table without leaving translated code. An instruction that has no translation calls its function in the interpreter.
 - "Often" begins at 60 times and doubles with every 256 KB of code, up to 480. The space is a ring of 3 MB (64 MB for games); when it is full, the oldest 384 KB go, and what is still in use soon comes back.
 - The code lies in memory that is mapped twice, once for writing and once for executing. If the system refuses that, everything is interpreted.
-- Nearly all vector instructions have a translation (`jit/vec.rs`), and some pairs that often come together are done at once. `tests/perf/neon.sh` measures real decoders.
+- On Apple Silicon (`jit/arm.rs`) most instructions are copied as they are, and nearly all registers of the app are those of the processor. What depends on its place (branches, `adr`, literals), reaches for the registers that are ours, or asks the system is made anew. The threads of an app take turns there; on x86-64 several can run at once (`hands.rs`).
+- On x86-64, nearly all vector instructions have a translation (`jit/vec.rs`), and some pairs that often come together are done at once. `tests/perf/neon.sh` measures real decoders.
 - The result is the same as the interpreter's, bit for bit. `jit/test.rs` compares the two with random programs, and the interpreter was compared with QEMU. NaN values differ between Arm and x86, but every such case makes x86 report "invalid"; that report becomes a fault, and the interpreter repeats the instruction (`fpu.rs`).
 
 ### The kernel that is not there

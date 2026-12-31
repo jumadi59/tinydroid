@@ -119,10 +119,9 @@ pub fn forget(d: &[u8]) {
     let e = (d.as_ptr() as usize + d.len()) & !(mem::OS_PAGE - 1);
     if e > a { unsafe { libc::madvise(a as *mut _, e - a, libc::MADV_DONTNEED); } }
 }
-#[cfg(target_arch = "x86_64")]
 pub fn translate() -> Result<(), &'static str> { page::catch(); code::provide(64 << 20, std::env::var("TINYDROID_JIT").map_or(false, |v| v == "less"), page::guest().0) }
-#[cfg(target_arch = "x86_64")]
-pub fn java_code() -> Result<tinydroid_core::dj::Space, &'static str> { page::catch(); code::java(64 << 20, 16 << 20) }
+/// The same for code made from Java. (Files with such code are for x86-64 only: Apple Silicon runs nothing from a file that is not signed.)
+pub fn java_code() -> Result<tinydroid_core::dj::Space, &'static str> { page::catch(); code::java(64 << 20, if cfg!(target_arch = "x86_64") { 16 << 20 } else { 0 }) }
 pub fn parts() -> String { String::new() }
 
 fn rusage_v4() -> Option<libc::rusage_info_v4> {
