@@ -6,6 +6,6 @@ WSYS=${WSYS:-$R/image-win}                  # the same without symbolic links, f
 BIN=${BIN:-$R/target/quick/tinydroid}
 EXE=${EXE:-$R/target/x86_64-pc-windows-gnu/quick/tinydroid.exe}
 WINE=${WINE:-wine}; export WINEPREFIX=${WINEPREFIX:-$TOOLS/wine} WINEDEBUG=${WINEDEBUG:--all} WINEARCH=win64
-export LC_ALL=C.UTF-8
+if [ "$(uname)" = Darwin ]; then export LC_ALL=en_US.UTF-8; else export LC_ALL=C.UTF-8; fi
 # paths of this computer as the Windows program wants them (what --open names is one of the device)
 wpath() { local x o; a=(); for x in "$@"; do case "$o$x" in /*) a+=("Z:${x//\//\\}");; *) a+=("$x");; esac; o=; [ "$x" != --open ] || o=$x; done; }

@@ -53,8 +53,9 @@ def dump(image, inside, folder):
 
 def main():
     if len(sys.argv) != 3: sys.exit(__doc__)
-    if not shutil.which('debugfs', path=os.environ.get('PATH', '') + ':/usr/sbin:/sbin'): sys.exit('debugfs is missing: apt install e2fsprogs')
-    os.environ['PATH'] += ':/usr/sbin:/sbin'
+    extra = ':/usr/sbin:/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/usr/local/opt/e2fsprogs/sbin'
+    if not shutil.which('debugfs', path=os.environ.get('PATH', '') + extra): sys.exit('debugfs is missing: apt install e2fsprogs (or brew install e2fsprogs)')
+    os.environ['PATH'] += extra
     out = os.path.abspath(sys.argv[2]); tmp = out + '.tmp'
     if os.path.exists(out): sys.exit(f'{out} is there already')
     shutil.rmtree(tmp, ignore_errors=True); os.makedirs(tmp)

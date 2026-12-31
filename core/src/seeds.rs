@@ -110,7 +110,7 @@ pub fn nothing() { let h = HEAP.load(std::sync::atomic::Ordering::Relaxed) as *m
 #[cfg(not(target_arch = "wasm32"))]
 impl Heap {
     /// Bytes of address space for the tables
-    pub(crate) const TABLES: usize = (RESERVE >> 7) + (RESERVE >> PSHIFT) * (std::mem::size_of::<Tail>() + 2) + (crate::visits::KEPT * LOOK).next_multiple_of(4096);
+    pub(crate) const TABLES: usize = (RESERVE >> 7) + (RESERVE >> PSHIFT) * (std::mem::size_of::<Tail>() + 2) + (crate::visits::KEPT * LOOK).next_multiple_of(16384);
     #[inline(always)]
     fn tail(&self, p: u32) -> &'static mut Tail { unsafe { &mut *self.tails.add(p as usize) } }
     /// How many objects begin in page p, fillers left out, and one: as it was locked. 0: nobody has counted

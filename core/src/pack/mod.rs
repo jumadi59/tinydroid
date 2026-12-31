@@ -19,6 +19,9 @@ pub mod heap;
 mod heap_codes;
 #[cfg(target_arch = "x86_64")]
 mod pixels;
+#[cfg(target_arch = "aarch64")]
+#[path = "pixels_a64.rs"]
+mod pixels;
 mod sets;
 pub use codes::MODEL;
 pub use sets::SETS;
@@ -176,7 +179,7 @@ impl<'a> Out<'a> {
 /// # Safety
 /// Both must point to as much memory as said, `s` to 16 bytes more, and not overlap.
 pub unsafe fn pack(s: *const u8, o: *mut u8, most: usize) -> Option<usize> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if let Some(n) = as_picture(s, o, most) {
         // Tables of small numbers look like a picture as well, and there copies leave a third of what this leaves. In a photo there are none, and that is known after a quarter
         // of the page. (A page with copies takes a little longer to open, so they have to be worth it)
@@ -192,7 +195,7 @@ pub unsafe fn pack(s: *const u8, o: *mut u8, most: usize) -> Option<usize> {
 ///
 /// # Safety
 /// As for `pack`
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 unsafe fn as_picture(s: *const u8, o: *mut u8, most: usize) -> Option<usize> {
     if pixels::like(s) { return pixels::pack(s, o, most); }
     if let Some(two) = pixels::like_plane(s) {
@@ -210,9 +213,9 @@ unsafe fn as_picture(s: *const u8, o: *mut u8, most: usize) -> Option<usize> {
 pub unsafe fn picture(s: *const u8) -> Option<bool> {
     let w = r64(s, 0);
     if w == w.rotate_left(32) && (0..PAGE).step_by(64).all(|i| r64(s, i) == w) { return None; }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     return Some(pixels::like_plane(s).is_some() || pixels::like(s));
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     Some(false)
 }
 /// Is there nothing that `press` could do for this one from `pack`?
@@ -374,7 +377,7 @@ impl Copies {
 /// # Safety
 /// `s` must come from `pack`.
 pub unsafe fn unpack(s: *const u8, o: *mut u8) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if done(s) { return pixels::unpack(s, o); }
     if bytes::ours(s) { return bytes::unpack(s, o); }
     unpack_with(&CODEC, s, o)
@@ -515,7 +518,7 @@ mod tests {
             for _ in 0..PAGE / 4 { for (k, v) in c.iter_mut().enumerate() { if k < 3 || clear && round % 6 == 0 { *v = (*v + rnd(soft) as i32 - soft as i32 / 2).clamp(0, 255); } p.push(*v as u8); } }
             if round % 7 == 0 { for _ in 0..rnd(200) { p[rnd(PAGE)] = rnd(256) as u8; } }
             let n = there_and_back(&p);
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 let mut o = vec![0u8; PAGE + PAGE / 2];
                 let Some(l) = (unsafe { pixels::pack(p.as_ptr(), o.as_mut_ptr(), PAGE + 300) }) else { panic!("{soft}") };
@@ -527,7 +530,7 @@ mod tests {
             }
         }
         // photos whose colours are the same for two pixels each, wherever the pairs begin, with a few that are cut off at white
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         for round in 0..1200 {
             let (at, w, clear) = (round & 1, 500 + rnd(700), round % 5 == 0);
             let (mut y, mut c) = (128i32, [0i32; 2]);
@@ -546,7 +549,7 @@ mod tests {
             if !clear { assert!(l < 1700 && o[0] >> 1 & 3 == 1 + at as u8, "{l}, {}", o[0] >> 1); }
         }
         // the same with 16 bits for a pixel, and anything at all
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         for round in 0..1500 {
             let (soft, mut c) = (1 + rnd(12), [rnd(32) as i32, rnd(64) as i32, rnd(32) as i32]);
             let mut p = vec![];
@@ -563,7 +566,7 @@ mod tests {
             if round % 9 != 8 { let n = there_and_back(&p); if soft < 6 { assert!(l < 2300 && n.unwrap() <= l, "{soft}: {l} {n:?}"); } }
         }
         // planes of a video: lines of any length, what is above is near, one or two bytes for a sample; and anything at all
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         for round in 0..3000 {
             let (two, line, soft) = (round % 3 == 0, 16 * (4 + rnd(140)), 1 + rnd(9));
             let (z, top) = if two { (2, 1023) } else { (1, 255) };

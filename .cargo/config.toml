@@ -6,3 +6,10 @@ rustflags = ["-C", "target-cpu=x86-64-v2"]
 # (what translated code calls) would keep things there
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "target-cpu=x86-64-v2", "-C", "no-redzone=yes", "-C", "link-arg=-Wl,--stack,16777216"]
+
+# 16 MiB main stack as on Windows; macOS defaults to 8 MiB
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-Wl,-stack_size,0x1000000"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "target-cpu=x86-64-v2", "-C", "link-arg=-Wl,-stack_size,0x1000000"]

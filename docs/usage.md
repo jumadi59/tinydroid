@@ -2,6 +2,7 @@
 
 - [Windows](#windows)
 - [Linux](#linux)
+- [macOS](#macos)
 - [Browser](#browser)
 - [Installing apps](#installing-apps)
 - [Developing with adb](#developing-with-adb)
@@ -55,6 +56,22 @@ On a computer without a display, with 0.11.5 and older versions, or if you prefe
 Files that you drop on the page go to the Download folder of the device, APKs are installed. What you copy into `storage/data/app` is installed as well. `storage` is made next to the program, or at the top of the source tree if the program was started from `target`.
 
 With `--serve`, apps have no network unless you say `--net`.
+
+## macOS
+
+You need macOS 13 (Ventura) or newer on Apple Silicon (arm64) or Intel (x86-64), on a real Mac (not inside a virtual machine or Rosetta 2).
+
+Open the `.dmg` and drag `Tinydroid.app` into `Applications`, or launch it directly with `open Tinydroid.app`. For unsigned/ad-hoc builds, if Gatekeeper blocks the first launch, right-click `Tinydroid.app` → **Open** (or allow it under **System Settings → Privacy & Security**).
+
+The window uses AppKit/QuartzCore with Retina scaling and CoreAudio sound. Drop an `.apk`, `.xapk`, `.apks`, `.apkm`, `.apk+` or `.zip` onto the window to install it; other files go to `/sdcard/Download`. The five buttons below the screen are Back, Home, Open a file, Rotate and Full screen. Common shortcuts: `Cmd+Q` quits, `Cmd+V` pastes text, `Cmd+R` rotates, `Cmd+Ctrl+F` (or `F11`) toggles full screen, and `F10` toggles the memory meter.
+
+OpenGL ES 3 hardware acceleration uses ANGLE on Metal (`libEGL.dylib` + `libGLESv2.dylib`, bundled in `Tinydroid.app/Contents/Frameworks/` when installed via `tools/mac/angle.sh`) and presents fullscreen 3D games directly via `CAMetalLayer`; without ANGLE, Tinydroid falls back to the CPU renderer. Pass `--gl gpu`, `--gl cpu`, or `--gl auto` to override.
+
+From the terminal (or over SSH), run the binary inside the bundle with `--serve 8080 --net`, `--adb`, or `--script "..."`:
+
+    Tinydroid.app/Contents/MacOS/tinydroid --serve 8080 --net --adb
+
+User data (`storage/`) is stored in `~/Library/Application Support/Tinydroid/storage` when started from a `.app` bundle (so updating `Tinydroid.app` preserves installed apps and keeps the bundle signature intact), or next to the binary / `--data DIR` when launched from the terminal.
 
 ## Browser
 

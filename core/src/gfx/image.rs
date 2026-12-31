@@ -62,14 +62,41 @@ fn whole_line(s: &[u8], o: &mut [u32]) {
     }
     plain_line(&s[n * 4..], &mut o[n..]);
 }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn whole_line(s: &[u8], o: &mut [u32]) {
+    use std::arch::aarch64::*;
+    let n = o.len() & !3;
+    assert!(s.len() >= o.len() * 4);
+    unsafe {
+        const IDX: [u8; 16] = [6, 7, 6, 7, 6, 7, 6, 7, 14, 15, 14, 15, 14, 15, 14, 15];
+        let (solid, half, idx) = (vdupq_n_u32(0xff00_0000), vdupq_n_u16(128), vld1q_u8(IDX.as_ptr()));
+        let times = |v: uint16x8_t, a: uint16x8_t| {
+            let a = vreinterpretq_u16_u8(vqtbl1q_u8(vreinterpretq_u8_u16(a), idx));
+            let t = vaddq_u16(vmulq_u16(v, a), half);
+            vshrq_n_u16::<8>(vaddq_u16(t, vshrq_n_u16::<8>(t)))
+        };
+        for k in (0..n).step_by(4) {
+            let p32 = vld1q_u32(s.as_ptr().add(k * 4) as *const u32);
+            if vminvq_u32(vshrq_n_u32::<24>(p32)) == 255 {
+                vst1q_u32(o.as_mut_ptr().add(k), p32);
+            } else {
+                let (p, q) = (vreinterpretq_u8_u32(p32), vreinterpretq_u8_u32(vorrq_u32(p32, solid)));
+                let lo = vqmovn_u16(times(vmovl_u8(vget_low_u8(q)), vmovl_u8(vget_low_u8(p))));
+                let hi = vqmovn_u16(times(vmovl_high_u8(q), vmovl_high_u8(p)));
+                vst1q_u8(o.as_mut_ptr().add(k) as *mut u8, vcombine_u8(lo, hi));
+            }
+        }
+    }
+    plain_line(&s[n * 4..], &mut o[n..]);
+}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 use plain_line as whole_line;
 fn plain_line(s: &[u8], o: &mut [u32]) { for (o, p) in o.iter_mut().zip(s.chunks_exact(4)) { *o = scale(u32::from_le_bytes([p[0], p[1], p[2], 255]), p[3] as u32); } }
 fn solid_line(s: &[u8], o: &mut [u32]) { for (o, p) in o.iter_mut().zip(s.chunks_exact(3)) { *o = u32::from_le_bytes([p[0], p[1], p[2], 255]); } }
 /// Pixels -> 565
 pub fn thin(s: &[u8]) -> Vec<u8> {
     let mut v = vec![0u8; s.len() / 4 * 2];
-    #[allow(unused_mut)]
+    #[allow(unused_mut, unused_assignments)]
     let mut n = 0;
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -79,6 +106,20 @@ pub fn thin(s: &[u8]) -> Vec<u8> {
         // the pack knows only numbers with a sign
         let four = |p: *const u8| { let p = _mm_loadu_si128(p as *const _); let v = _mm_or_si128(_mm_or_si128(_mm_slli_epi32(_mm_and_si128(p, r), 8), _mm_srli_epi32(_mm_and_si128(p, g), 5)), _mm_srli_epi32(_mm_and_si128(p, b), 19)); _mm_srai_epi32(_mm_slli_epi32(v, 16), 16) };
         for k in (0..n).step_by(8) { let p = s.as_ptr().add(k * 4); _mm_storeu_si128(v.as_mut_ptr().add(k * 2) as *mut _, _mm_packs_epi32(four(p), four(p.add(16)))); }
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        n = s.len() / 32 * 8;
+        let (r, g, b) = (vdupq_n_u32(0xf8), vdupq_n_u32(0xfc00), vdupq_n_u32(0xf8_0000));
+        let four = |p: *const u8| {
+            let p = vld1q_u32(p as *const u32);
+            vmovn_u32(vorrq_u32(vorrq_u32(vshlq_n_u32::<8>(vandq_u32(p, r)), vshrq_n_u32::<5>(vandq_u32(p, g))), vshrq_n_u32::<19>(vandq_u32(p, b))))
+        };
+        for k in (0..n).step_by(8) {
+            let p = s.as_ptr().add(k * 4);
+            vst1q_u16(v.as_mut_ptr().add(k * 2) as *mut u16, vcombine_u16(four(p), four(p.add(16))));
+        }
     }
     for (o, p) in v[n * 2..].chunks_exact_mut(2).zip(s[n * 4..].chunks_exact(4)) { o.copy_from_slice(&(to565(u32::from_le_bytes([p[0], p[1], p[2], p[3]])) as u16).to_le_bytes()); }
     v

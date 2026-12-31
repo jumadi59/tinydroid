@@ -412,7 +412,7 @@ impl Yuv {
                 let (from, to) = (lo >> s, ((hi + s as usize >> s) + s as usize).min(n));
                 let first = o + (ct >> s) * st + (cl >> s);
                 // the lines after these come from another place in memory that the processor does not guess
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 if f.turn == 0 { let far = iy + 2 + (step >> 16) as usize; if far < h { super::wide::soon(&f.px[first + far * st + from..][..to - from]); } }
                 let (a, b): (&[u8], &[u8]) = match f.turn {
                     0 => (&f.px[first + iy * st + from..][..to - from], &f.px[first + next * st + from..][..to - from]),
@@ -438,9 +438,11 @@ impl Yuv {
     fn line(&self, y: &[u8], u: &[u8], v: &[u8], out: &mut [u32]) {
         #[cfg(target_arch = "x86_64")]
         let at = unsafe { if super::wide::have() { super::wide::video(self.short(), y, u, v, out) } else { self.sixteens(y, u, v, out) } };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        let at = unsafe { if super::wide::have() { super::wide::video(self.short(), y, u, v, out) } else { 0 } };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let at = 0;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if super::wide::have() && at < out.len() && out.len() - at <= 48 {
             // the last ones, with more behind them: between the last sample of chroma and the next one is the last one
             let n = out.len() - at;
@@ -454,7 +456,7 @@ impl Yuv {
         self.rest(y, u, v, out, at)
     }
     /// What `rest` works with: luma's offset and factor, V to red, U and V to green, U to blue
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn short(&self) -> [i16; 6] { [self.y0 as i16, (self.y >> 3) as i16, (self.rv >> 4) as i16, (self.gu >> 4) as i16, (self.gv >> 4) as i16, (self.bu >> 4) as i16] }
     /// As much of the line as there is in groups of sixteen, with the same numbers as `rest`; returns how much that is. Compilers do not make this of it by themselves.
     #[cfg(target_arch = "x86_64")]
@@ -550,7 +552,7 @@ impl Turned {
         // clockwise: from the lowest line up, and to the right from line to line; otherwise the other way round
         let px = &f.px[first..first + (h - 1) * st + w];
         let mut i = 0;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if k == 16 { while i + 16 <= h {
             // the last line there goes first here, or the last column
             let (s, d) = (px.as_ptr(), self.d.as_mut_ptr());
@@ -566,9 +568,9 @@ impl Turned {
 }
 /// Bytes of two lines, `k` of 256 parts of the second
 fn mix(a: &[u8], b: &[u8], k: u16, half: u16, o: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let at = if super::wide::have() { unsafe { super::wide::mix(a, b, k, half, o) } } else { 0 };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let at = 0;
     mix_(&a[at..], &b[at..], k, half, &mut o[at..])
 }
@@ -650,6 +652,8 @@ impl Shader {
                 if affine && st.abs() < 1e-7 { let c = look(t0); out.fill(c); return; }
                 #[cfg(target_arch = "x86_64")]
                 let out = if affine && self.tile == 0 { let four = out.len() & !3; let (a, b) = out.split_at_mut(four); unsafe { let most = if super::wide::have() { four & !7 } else { 0 }; if most > 0 { super::wide::ramp(&self.lut, t0, st, x, &mut a[..most]); } ramp4(&self.lut, t0, st, x + most as i32, &mut a[most..]); } for (i, o) in b.iter_mut().enumerate() { *o = look(t0 + st * (x + (four + i) as i32) as f32); } return; } else { out };
+                #[cfg(target_arch = "aarch64")]
+                let out = if affine && self.tile == 0 && super::wide::have() { let four = out.len() & !3; let (a, b) = out.split_at_mut(four); unsafe { super::wide::ramp(&self.lut, t0, st, x, a); } for (i, o) in b.iter_mut().enumerate() { *o = look(t0 + st * (x + (four + i) as i32) as f32); } return; } else { out };
                 for (i, o) in out.iter_mut().enumerate() { *o = look(if affine { t0 + st * (x + i as i32) as f32 } else { g(inv.map(px + i as f32, py)) }); }
             }
             Kind::Radial(c, r) => for (i, o) in out.iter_mut().enumerate() { let p = inv.map(px + i as f32, py); *o = look(((p.0 - c.0).powi(2) + (p.1 - c.1).powi(2)).sqrt() / r); },
@@ -700,7 +704,7 @@ impl Shader {
                         return;
                     }
                     if fast { let line = |p: *const u8| -> &[u32] { unsafe { std::slice::from_raw_parts(p as *const u32, w) } }; return if whole { shift(line(top), p0.0.floor() as i32, out) } else { stretch(line(top), line(next), fv, x, step, out) }; }
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                     if !whole && step >= 0x9000 {
                         // the lines stay as they are, only what is looked at gets its full colours
                         let line = |p: *const u8| -> &[u16] { unsafe { std::slice::from_raw_parts(p as *const u16, w) } };
@@ -826,6 +830,18 @@ fn pick(a: &[u16], b: &[u16], fv: u32, x: i64, step: i64, out: &mut [u32]) {
     k += m;
     while k < n { out[k] = one(x); k += 1; x += step; }
 }
+#[cfg(target_arch = "aarch64")]
+fn pick(a: &[u16], b: &[u16], fv: u32, x: i64, step: i64, out: &mut [u32]) {
+    let end = (a.len() as i64 - 1) << 16;
+    let mix = |a: u32, b: u32, f: u32| { let g = 256 - f; let rb = ((a & 0xff00ff) * g + (b & 0xff00ff) * f) >> 8 & 0xff00ff; let ag = ((a >> 8 & 0xff00ff) * g + (b >> 8 & 0xff00ff) * f) & 0xff00ff00; rb | ag };
+    let one = |x: i64| { let p = x.clamp(0, end); let i = (p >> 16) as usize; let k = (i + 1).min(a.len() - 1); let c = |i: usize| mix(from565(a[i] as u32), from565(b[i] as u32), fv); mix(c(i), c(k), (p >> 8 & 255) as u32) };
+    let n = out.len();
+    let (mut k, mut x) = (0, x);
+    while k < n && x < 0 { out[k] = one(x); k += 1; x += step; }
+    let m = (((end - x).max(0) / step) as usize).min(n - k) & !3;
+    if super::wide::have() && m > 0 { unsafe { super::wide::pick(a, b, fv, x, step, &mut out[k..k + m]); } k += m; x += step * m as i64; }
+    while k < n { out[k] = one(x); k += 1; x += step; }
+}
 /// Two lines mixed (`fv` of 256 of the second), then picked from at `x`, `step` apart, 16.16.
 fn stretch(a: &[u32], b: &[u32], fv: u32, x: i64, step: i64, out: &mut [u32]) {
     let n = a.len();
@@ -836,7 +852,7 @@ fn stretch(a: &[u32], b: &[u32], fv: u32, x: i64, step: i64, out: &mut [u32]) {
     let base = (lo as i64) << 16;
     let (a, b) = (&a[lo..hi], &b[lo..hi]);
     if fv == 0 { return pull(a, x - base, end - base, step, out); }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if step >= SPARSE && super::wide::have() { return pull_(a, x - base, end - base, step, out, |i| mix1(a[i], b[i], fv), |p, o| unsafe { let k = o.len() & !7; super::wide::both(a, b, fv, p, step as u32, &mut o[..k]); k }); }
     thread_local! { static T: RefCell<Vec<u32>> = Default::default(); }
     T.with(|t| {
@@ -849,7 +865,7 @@ fn stretch(a: &[u32], b: &[u32], fv: u32, x: i64, step: i64, out: &mut [u32]) {
     })
 }
 /// From this step on so few of the pixels of a line are looked at that the others are better not mixed
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const SPARSE: i64 = 0x14000;
 /// Four parts of two pixels, `f` of 256 of the second
 #[inline(always)]
@@ -864,7 +880,9 @@ fn pull(t: &[u32], x: i64, end: i64, step: i64, out: &mut [u32]) {
     pull_(t, x, end, step, out, |i| t[i], |p, o| {
         #[cfg(target_arch = "x86_64")]
         unsafe { if super::wide::have() { let k = o.len() & !7; super::wide::some(t, p, step as u32, &mut o[..k]); return k; } let k = o.len() & !3; some(t, p, step as u32, &mut o[..k]); k }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        unsafe { if super::wide::have() { let k = o.len() & !3; super::wide::some(t, p, step as u32, &mut o[..k]); return k; } 0 }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         { let _ = (p, o); 0 }
     })
 }
@@ -1158,8 +1176,8 @@ mod tests {
             }
         }
     }    fn dice() -> impl FnMut() -> u64 { let mut r = 0x1234_5678_9abc_def1u64; move || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r } }
-    /// With and without AVX2, both ways
-    fn ways(f: impl Fn(&str)) { f("as it comes"); #[cfg(target_arch = "x86_64")] super::super::wide::without(|| f("without AVX2")); }
+    /// With and without SIMD, both ways
+    fn ways(f: impl Fn(&str)) { f("as it comes"); #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))] super::super::wide::without(|| f("without SIMD")); }
     /// Every width, both ends, many steps: two lines, mixed and picked from, are what one gets pixel by pixel.
     #[test]
     fn stretched_anywhere() {
@@ -1285,7 +1303,7 @@ mod tests {
                 let mut out = vec![0u32; w];
                 time(what, lines as usize, &mut |y| Yuv::of(&f).row(&f, step / 2, step * y as i64 + step / 2, step, &mut out));
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             for (what, w, to) in [("16 bits, 1080 to 480", 1080usize, 480usize), ("16 bits, 640 to 480", 640, 480)] {
                 let px: Vec<u16> = (0..w * 256).map(|_| next() as u16).collect();
                 let mut out = vec![0u32; to];

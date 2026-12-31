@@ -17,7 +17,7 @@ pub(super) fn u32b(d: &[u8], o: usize) -> u32 { (u16b(d, o) as u32) << 16 | u16b
 
 pub struct Font {
     pub d: &'static [u8], pub id: u32, glyf: usize, loca: usize, long: bool, hmtx: usize, nh: u16, cmap: usize, cfmt: u16, pub upem: f32, pub ng: u16,
-    pub asc: f32, pub desc: f32, pub gap: f32, pub weight: u16, pub italic: bool, pub(super) kern: usize, cff: Option<Cff>, cbdt: (usize, usize), pub(super) colr: (usize, usize), pub path: String,
+    pub asc: f32, pub desc: f32, pub gap: f32, pub weight: u16, pub italic: bool, pub(super) kern: usize, cff: Option<Cff>, cbdt: (usize, usize), sbix: usize, pub(super) colr: (usize, usize), pub path: String,
     ascii: [u16; 128], under: (f32, f32), pub top: f32, pub bottom: f32, ttc: usize, var: Option<Var>,
     // substitutions of glyphs and their positions, and where those of a feature are, once somebody has asked
     pub(super) subst: usize, pub(super) place: usize, asked: RefCell<Vec<([u8; 4], [u8; 4], Rc<Vec<usize>>)>>,
@@ -201,7 +201,7 @@ impl Font {
         let mut f = Font {
             d, id, glyf: t(b"glyf"), loca: t(b"loca"), long: i16b(d, head + 50) != 0, hmtx: t(b"hmtx"), nh: u16b(d, hhea + 34).max(1), cmap: best.1, cfmt: best.2, upem,
             ng: u16b(d, t(b"maxp") + 4), asc: -(i16b(d, hhea + 4) as f32) / upem, desc: -(i16b(d, hhea + 6) as f32) / upem, gap: i16b(d, hhea + 8) as f32 / upem,
-            weight: if os2 != 0 { u16b(d, os2 + 4) } else { 400 }, italic: os2 != 0 && u16b(d, os2 + 62) & 1 != 0, kern: t(b"kern"), cff, cbdt: (t(b"CBLC"), t(b"CBDT")), colr: (t(b"COLR"), t(b"CPAL")), path: path.into(), ascii: [0; 128],
+            weight: if os2 != 0 { u16b(d, os2 + 4) } else { 400 }, italic: os2 != 0 && u16b(d, os2 + 62) & 1 != 0, kern: t(b"kern"), cff, cbdt: (t(b"CBLC"), t(b"CBDT")), sbix: t(b"sbix"), colr: (t(b"COLR"), t(b"CPAL")), path: path.into(), ascii: [0; 128],
             under: if post != 0 { (-(i16b(d, post + 8) as f32) / upem, i16b(d, post + 10) as f32 / upem) } else { (0.1, 0.05) },
             top: -(i16b(d, head + 42) as f32) / upem, bottom: -(i16b(d, head + 38) as f32) / upem, ttc, var: None, subst: t(b"GSUB"), place: t(b"GPOS"), asked: Default::default(), pairs: Default::default(), joins: Cell::new(None), lang: Cell::new((0, false)), plans: Default::default(),
         };
@@ -287,7 +287,7 @@ impl Font {
     /// Advance in ems.
     pub fn advance(&self, g: u16) -> f32 { (u16b(self.d, self.hmtx + g.min(self.nh - 1) as usize * 4) as f32 + self.var.as_ref().map_or(0., |v| v.width(self.d, g))) / self.upem }
     pub fn underline(&self) -> (f32, f32) { self.under }
-    pub fn is_color(&self) -> bool { self.cbdt.0 != 0 || self.colr.0 != 0 }
+    pub fn is_color(&self) -> bool { self.cbdt.0 != 0 || self.sbix != 0 || self.colr.0 != 0 }
 
     fn at(&self, g: u16) -> Option<usize> {
         if g >= self.ng || self.glyf == 0 { return None; }
@@ -572,26 +572,46 @@ impl Font {
     }
     /// PNG strike of a colour glyph: (png, bearing x, bearing y, ppem)
     pub fn color(&self, g: u16) -> Option<(&'static [u8], f32, f32, f32)> {
-        let (l, t) = self.cbdt;
-        if l == 0 { return None; }
         let d = self.d;
-        let s = l + 8;
-        let (ia, ni, ppem) = (l + u32b(d, s) as usize, u32b(d, s + 8) as usize, u8b(d, s + 45) as f32);
-        for i in 0..ni {
-            let e = ia + i * 8;
-            let (f, z) = (u16b(d, e), u16b(d, e + 2));
-            if g < f || g > z { continue; }
-            let h = ia + u32b(d, e + 4) as usize;
-            let (ifm, imf, off) = (u16b(d, h), u16b(d, h + 2), u32b(d, h + 4) as usize);
-            let k = (g - f) as usize;
-            let (a, b) = match ifm { 1 => (u32b(d, h + 8 + k * 4), u32b(d, h + 12 + k * 4)), 3 => (u16b(d, h + 8 + k * 2) as u32, u16b(d, h + 10 + k * 2) as u32), _ => return None };
-            if a == b { return None; }
-            let p = t + off + a as usize;
-            let (bx, by, hs) = match imf { 17 => (u8b(d, p + 2) as i8 as f32, u8b(d, p + 3) as i8 as f32, 5), 18 => (u8b(d, p + 2) as i8 as f32, u8b(d, p + 3) as i8 as f32, 8), _ => return None };
-            let n = u32b(d, p + hs) as usize;
-            return Some((part(d, p + hs + 4, p + hs + 4 + n), bx, by, ppem));
+        let (l, t) = self.cbdt;
+        if l != 0 {
+            let s = l + 8;
+            let (ia, ni, ppem) = (l + u32b(d, s) as usize, u32b(d, s + 8) as usize, u8b(d, s + 45) as f32);
+            for i in 0..ni {
+                let e = ia + i * 8;
+                let (f, z) = (u16b(d, e), u16b(d, e + 2));
+                if g < f || g > z { continue; }
+                let h = ia + u32b(d, e + 4) as usize;
+                let (ifm, imf, off) = (u16b(d, h), u16b(d, h + 2), u32b(d, h + 4) as usize);
+                let k = (g - f) as usize;
+                let (a, b) = match ifm { 1 => (u32b(d, h + 8 + k * 4), u32b(d, h + 12 + k * 4)), 3 => (u16b(d, h + 8 + k * 2) as u32, u16b(d, h + 10 + k * 2) as u32), _ => return None };
+                if a == b { return None; }
+                let p = t + off + a as usize;
+                let (bx, by, hs) = match imf { 17 => (u8b(d, p + 2) as i8 as f32, u8b(d, p + 3) as i8 as f32, 5), 18 => (u8b(d, p + 2) as i8 as f32, u8b(d, p + 3) as i8 as f32, 8), _ => return None };
+                let n = u32b(d, p + hs) as usize;
+                return Some((part(d, p + hs + 4, p + hs + 4 + n), bx, by, ppem));
+            }
         }
-        None
+        // Apple Color Emoji (OpenType `sbix` table): PNG strikes indexed by glyph id
+        let sb = self.sbix;
+        if sb == 0 || g >= self.ng { return None; }
+        let ns = u32b(d, sb + 4) as usize;
+        let mut best: Option<(u16, usize)> = None;
+        for i in 0..ns.min(32) {
+            let st = sb + u32b(d, sb + 8 + i * 4) as usize;
+            let ppem = u16b(d, st);
+            if ppem == 0 { continue; }
+            if best.map_or(true, |(bp, _)| (ppem <= 160 && (bp > 160 || ppem > bp)) || (bp > 160 && ppem < bp)) { best = Some((ppem, st)); }
+        }
+        let (ppem, st) = best?;
+        let (a, b) = (u32b(d, st + 4 + g as usize * 4) as usize, u32b(d, st + 8 + g as usize * 4) as usize);
+        if b <= a + 8 { return None; }
+        let p = st + a;
+        if part(d, p + 4, p + 8) != b"png " { return None; }
+        let png = part(d, p + 8, st + b);
+        if png.len() < 24 { return None; }
+        let h = u32b(png, 20) as f32;
+        Some((png, i16b(d, p) as f32, i16b(d, p + 2) as f32 + h, ppem as f32))
     }
 }
 struct Cs { st: Vec<f32>, x: f32, y: f32, hints: usize, wid: bool, open: bool }

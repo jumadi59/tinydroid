@@ -5,9 +5,10 @@ bash java/build.sh; RELEASE=1 bash tests/apk.sh apps/home target/home.apk target
 # what every start reads lies together, in our code and in that of the image
 python3 tools/arrange.py target/tinydroid.dex
 # (new files: a device that runs has the old ones mapped)
+put() { rm -f "$2/$(basename "$1")"; cp "$1" "$2/"; }
 for i in "$SYS" "$WSYS"; do
-    [ -d "$i/system" ] || continue; mkdir -p "$i/system/app"; cp --remove-destination target/tinydroid.dex "$i/system/framework/"; cp --remove-destination target/home.apk "$i/system/app/"
+    [ -d "$i/system" ] || continue; mkdir -p "$i/system/app"; put target/tinydroid.dex "$i/system/framework"; put target/home.apk "$i/system/app"
     [ ! -f "$TOOLS/android-11/android.jar" ] || python3 -B tools/mkimage.py --mend "$i" "$TOOLS/android-11/android.jar"
-    I=$i/apex/com.android.i18n/etc/icu; [ ! -d "$I" ] || { cp --remove-destination java/icu/translit66l.dat "$I/"; python3 -B tools/mkimage.py --world "$i" || true; }
+    I=$i/apex/com.android.i18n/etc/icu; [ ! -d "$I" ] || { put java/icu/translit66l.dat "$I"; python3 -B tools/mkimage.py --world "$i" || true; }
     python3 -B tools/words.py "$i"; python3 tools/arrange.py "$i"
 done

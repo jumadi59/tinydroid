@@ -32,6 +32,14 @@ use std::sync::atomic::*;
 
 const RANGE: usize = 1 << 18; // pages for each of the two heaps, for the guest's mappings, for its big blocks (ghost.rs), for the heap that it has reserved a place for itself, and for its other blocks (a64/blocks.rs)
 const RANGES: usize = 6;
+/// Logical 4 KiB pages per hardware OS page: 4 on Apple Silicon (16 KiB), 1 elsewhere (4 KiB).
+const GROUP: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { 4 } else { 1 };
+const OS_PAGE: usize = GROUP * PAGE;
+/// Sentinel stored in `at` for an all-zero sub-page inside a lent multi-page group.
+const NO_AT: u32 = u32::MAX;
+#[inline(always)] fn down_g(i: usize) -> usize { i & !(GROUP - 1) }
+#[inline(always)] fn down_os(a: usize) -> usize { a & !(OS_PAGE - 1) }
+#[inline(always)] fn up_os(a: usize) -> usize { (a + OS_PAGE - 1) & !(OS_PAGE - 1) }
 /// Where blocks of the app are: what is between them need not be kept
 const BLOCKS: usize = 5;
 // what a page is, in the low two bits
@@ -306,6 +314,7 @@ impl Cold {
     fn addr(&self, i: usize) -> usize { self.lo[i / RANGE] + i % RANGE * PAGE }
     /// Let everybody use page i. False if it has been open for some time.
     unsafe fn open(&mut self, i: usize) -> bool {
+        if GROUP > 1 { return self.open_group(down_g(i)); }
         #[cfg(feature = "trace")]
         if TRAIL.on() { if let Some(r) = self.step_on(i) { return r; } }
         let s = self.st.add(i);
@@ -399,6 +408,107 @@ impl Cold {
         }
         true
     }
+    /// Open all `GROUP` logical 4 KiB pages sharing one hardware OS page on 16 KiB systems (Apple Silicon).
+    unsafe fn open_group(&mut self, g: usize) -> bool {
+        let s0 = *self.st.add(g);
+        let f = s0 & FLAGS;
+        if g >= GUEST && (0..GROUP).any(|k| *self.st.add(g + k) & MINE == 0) { return false; }
+        if lends(g) && s0 & COPY != 0 {
+            for k in 0..GROUP { let at = *self.at.add(g + k); if at != NO_AT { self.store.free(at); } }
+            if !page::protect(self.addr(g), OS_PAGE, 3) { page::die("cold memory: cannot open pages\n"); }
+            let w = if SCAN.load(Ordering::Relaxed) { 0 } else { self.warm };
+            for k in 0..GROUP { let s = self.st.add(g + k); *s = (*s & FLAGS & !COPY) | w | OPEN; }
+            return true;
+        }
+        let p = if f & RO != 0 { 1 } else { 3 };
+        let heat = if SCAN.load(Ordering::Relaxed) { 0 } else { HEAT };
+        if self.learn != 0 && s0 & 3 != OPEN && heat != 0 && f & FILE == 0 && self.wokes < WOKE { self.again(g); }
+        match s0 & 3 {
+            OPEN => {
+                let me = page::me();
+                self.odd = (g, me, if (self.odd.0, self.odd.1) == (g, me) { self.odd.2 + 1 } else { 0 });
+                return self.odd.2 < 3;
+            }
+            LOCKED | EMPTY | PACKED if self.odd.1 != 0 => { self.odd.1 = 0; return self.open_group(g); }
+            LOCKED if self.all_of_it(g) => {}
+            LOCKED => {
+                self.pain += FAULT;
+                let mut n = GROUP;
+                while n < 8 && (g + n) % RANGE != 0 && g % RANGE + n + GROUP <= self.n[g / RANGE] && (0..GROUP).all(|j| *self.st.add(g + n + j) & !HOT == f | LOCKED) {
+                    for j in 0..GROUP { *self.st.add(g + n + j) = f | OPEN; }
+                    n += GROUP;
+                }
+                if !page::protect(self.addr(g), n * PAGE, p) { page::die("cold memory: cannot open pages\n"); }
+                for j in 0..GROUP { let s = self.st.add(g + j); *s = f | ((*s & HOT) + if heat != 0 { self.warm } else { 0 }).min(HOTTEST) | OPEN; }
+                self.count.faults += 1;
+            }
+            _ if (0..GROUP).all(|j| *self.st.add(g + j) & 3 == EMPTY) => {
+                if !page::renew_all(self.addr(g), OS_PAGE) || (p != 3 && !page::protect(self.addr(g), OS_PAGE, p)) { page::die("cold memory: cannot open pages\n"); }
+                for j in 0..GROUP { *self.st.add(g + j) = f | heat | OPEN; }
+                self.count.faults += 1;
+            }
+            _ if heat != 0 && self.frame(g).is_some_and(|k| self.frames[k].picture) => {
+                let t = std::time::Instant::now();
+                let k = self.frame(g).unwrap();
+                let (from, to) = (self.frames[k].i, self.frames[k].i + self.frames[k].n);
+                let (mut a, mut e) = (g, g + GROUP);
+                let packed = |x: usize| (0..GROUP).all(|j| { let s = *self.st.add(x + j); s & FLAGS == f && matches!(s & 3, PACKED | EMPTY) });
+                while a > from && a % ROW != 0 && packed(a - GROUP) { a -= GROUP; }
+                while e < to && e % ROW != 0 && packed(e) { e += GROUP; }
+                self.bring(a, e - a, 3);
+                for j in a..e { *self.st.add(j) = f | HOTTEST | OPEN; }
+                self.count.unpacked += (e - a) as u64;
+                self.pain += FAULT + t.elapsed().as_nanos() as u64;
+            }
+            _ => {
+                let t = std::time::Instant::now();
+                let sec = self.sec();
+                let (mut often, mut hot) = (false, false);
+                for j in 0..GROUP {
+                    let s = *self.st.add(g + j);
+                    hot |= s & HOT != 0;
+                    if s & 3 == PACKED {
+                        let at = *self.at.add(g + j);
+                        let h = self.store.head(at);
+                        self.store.get(at, self.buf.add(j * PAGE), heat == 0);
+                        let o = h.n() > 1 && heat == 0 && (8..self.long()).contains(&h.age(sec));
+                        often |= o;
+                        if !o { self.store.touch(at, sec); }
+                    } else {
+                        std::ptr::write_bytes(self.buf.add(j * PAGE), 0, PAGE);
+                    }
+                }
+                let look = lends(g) && (heat == 0 && !often || heat != 0 && !hot) && BLIND.load(Ordering::SeqCst) == 0;
+                if !page::bring(self.addr(g), self.buf, if look { 1 } else { p }, private(g)) { page::die("cold memory: cannot bring a page back\n"); }
+                if look {
+                    if self.lent - self.tail == OUT { self.collect(self.tail + 1); }
+                    for j in 0..GROUP {
+                        let s = self.st.add(g + j);
+                        if *s & 3 == EMPTY { *self.at.add(g + j) = NO_AT; }
+                        *s = f | COPY | if heat == 0 { *s & HOT } else { self.warm } | OPEN;
+                    }
+                    self.out[self.lent % OUT] = g as u32;
+                    self.lent += 1;
+                    if heat == 0 { self.count.scanned += GROUP as u64; } else { self.count.lent += GROUP as u64; }
+                } else {
+                    for j in 0..GROUP {
+                        let s = self.st.add(g + j);
+                        if *s & 3 == PACKED {
+                            let at = *self.at.add(g + j);
+                            if self.store.head(at).n() > 1 { self.count.apart += 1; }
+                            self.store.free(at);
+                        }
+                        *s = f | if heat != 0 { (self.warm + HEAT).min(HOTTEST) } else { 0 } | OPEN;
+                    }
+                    if heat != 0 { self.count.unpacked += GROUP as u64; } else { self.count.scanned += GROUP as u64; }
+                }
+                let took = FAULT + t.elapsed().as_nanos() as u64;
+                self.pain += took;
+                if heat == 0 { self.swept += took; }
+            }
+        }
+        true
+    }
     fn frame(&self, i: usize) -> Option<usize> { if i / RANGE != 3 { return None; } self.frames.iter().position(|f| f.n != 0 && i >= f.i && i - f.i < f.n) }
     /// Somebody needs page i, which is locked. If it is in a picture all of that opens, as far as it is only locked
     unsafe fn all_of_it(&mut self, i: usize) -> bool {
@@ -415,6 +525,15 @@ impl Cold {
     /// All pages among these n that `is` says get other rights, and `to` says what they are then. How many were there?
     unsafe fn each(&mut self, i: usize, n: usize, is: impl Fn(u8) -> bool, p: i32, to: impl Fn(u8) -> u8) -> usize {
         let (mut k, mut sum) = (0, 0);
+        if GROUP > 1 {
+            while k + GROUP <= n {
+                let mut m = 0;
+                while k + m + GROUP <= n && (0..GROUP).all(|j| is(*self.st.add(i + k + m + j))) { m += GROUP; }
+                if m != 0 && page::protect(self.addr(i + k), m * PAGE, p) { for j in k..k + m { let s = self.st.add(i + j); *s = to(*s); } sum += m; }
+                k += m.max(GROUP);
+            }
+            return sum;
+        }
         while k < n {
             let mut m = 0;
             while k + m < n && is(*self.st.add(i + k + m)) { m += 1; }
@@ -464,7 +583,28 @@ impl Cold {
     }
     /// The contents of `m` pages from i on, at most ROW, none of them open, come back together. Whoever calls says in `st` that they are.
     unsafe fn bring(&mut self, i: usize, m: usize, p: i32) {
-        let room = self.buf.add(PAGE * 4);
+        let room = self.buf.add(PAGE * 8);
+        if GROUP > 1 {
+            let mut g = 0;
+            while g + GROUP <= m {
+                let any_packed = (0..GROUP).any(|j| *self.st.add(i + g + j) & 3 == PACKED);
+                if any_packed {
+                    for j in 0..GROUP {
+                        if *self.st.add(i + g + j) & 3 == PACKED {
+                            let at = *self.at.add(i + g + j);
+                            self.store.get(at, room.add(j * PAGE), false);
+                            self.store.free(at);
+                        } else {
+                            std::ptr::write_bytes(room.add(j * PAGE), 0, PAGE);
+                        }
+                    }
+                    if !page::fill(self.addr(i + g), room, GROUP, private(i + g)) { page::die("cold memory: cannot bring pages back\n"); }
+                }
+                g += GROUP;
+            }
+            if !page::protect(self.addr(i), m * PAGE, p) { page::die("cold memory: cannot open pages\n"); }
+            return;
+        }
         let mut j = 0;
         while j < m {
             let mut q = j;
@@ -478,6 +618,23 @@ impl Cold {
     /// All pages from i to e are going to be read now: like `open` for each of them, but in larger parts.
     unsafe fn need(&mut self, mut i: usize, e: usize) {
         let t = std::time::Instant::now();
+        if GROUP > 1 {
+            i = down_g(i);
+            let e = down_g(e);
+            while i <= e {
+                let f = *self.st.add(i) & FLAGS;
+                if *self.st.add(i) & 3 == OPEN { i += GROUP; continue; }
+                let mut m = GROUP;
+                let most = if *self.st.add(i) & 3 == LOCKED { usize::MAX } else { ROW };
+                while m < most && i + m <= e && (0..GROUP).all(|j| *self.st.add(i + m + j) & FLAGS == f) && if most == ROW { *self.st.add(i + m) & 3 != OPEN } else { *self.st.add(i + m) & 3 == LOCKED } { m += GROUP; }
+                self.bring(i, m, 3);
+                for j in i..i + m { let s = self.st.add(j); *s = f | ((*s & HOT) + self.warm).min(HOTTEST) | OPEN; }
+                self.count.unpacked += m as u64;
+                i += m;
+            }
+            self.pain += t.elapsed().as_nanos() as u64;
+            return;
+        }
         while i <= e {
             let f = *self.st.add(i) & FLAGS;
             if *self.st.add(i) & 3 == OPEN { i += 1; continue; }
@@ -519,16 +676,16 @@ impl Cold {
         let asks = |i: usize, k: u32| (i ^ i >> 3) as u32 & 7 == k & 7;
         let mut k = 0;
         while k < n {
-            let i = l[k] as usize;
+            let i = down_g(l[k] as usize);
             k += 1;
-            if i % RANGE >= self.n[i / RANGE] || asks(i, self.wakes) { continue; }
+            if i % RANGE + GROUP > self.n[i / RANGE] || asks(i, self.wakes) { continue; }
             let f = *self.st.add(i) & FLAGS;
-            if i >= GUEST && f & MINE == 0 || f & FILE != 0 { continue; }
+            if i >= GUEST && (0..GROUP).any(|j| *self.st.add(i + j) & MINE == 0) || f & FILE != 0 { continue; }
             self.again(i);
             if *self.st.add(i) & 3 == OPEN { continue; }
             // neighbours that are remembered, too
-            let mut m = 1;
-            while m < ROW && k < n && l[k] as usize == i + m && (i + m) % RANGE != 0 && !asks(i + m, self.wakes) && *self.st.add(i + m) & FLAGS == f && *self.st.add(i + m) & 3 != OPEN { self.again(i + m); k += 1; m += 1; }
+            let mut m = GROUP;
+            while m < ROW && k < n && down_g(l[k] as usize) == i + m && (i + m) % RANGE != 0 && (i + m) % RANGE + GROUP <= self.n[i / RANGE] && !asks(i + m, self.wakes) && (0..GROUP).all(|j| *self.st.add(i + m + j) & FLAGS == f) && *self.st.add(i + m) & 3 != OPEN { self.again(i + m); k += 1; m += GROUP; }
             self.bring(i, m, if f & RO != 0 { 1 } else { 3 });
             for j in 0..m { *self.st.add(i + j) = f | HEAT | OPEN; }
             self.count.woken += m as u64;
@@ -537,7 +694,7 @@ impl Cold {
     /// It is wanted the next time, too.
     fn again(&mut self, i: usize) { if self.wokes < WOKE { self.woke[self.wokes] = i as u32; self.wokes += 1; } }
     /// Is there something of page i in the store? Then `at` says where. For pages that stay open it is the sum of what could not be packed.
-    unsafe fn has(&self, i: usize) -> bool { let s = *self.st.add(i); s & 3 == PACKED || lends(i) && s & (COPY | 3) == COPY | OPEN }
+    unsafe fn has(&self, i: usize) -> bool { let s = *self.st.add(i); s & 3 == PACKED || lends(i) && s & (COPY | 3) == COPY | OPEN && *self.at.add(i) != NO_AT }
     /// `collect`, a few at a time, until so much time is over. True: all of that is back.
     unsafe fn collect_for(&mut self, to: usize, most: std::time::Duration) -> bool {
         let t = std::time::Instant::now();
@@ -550,7 +707,15 @@ impl Cold {
             // neighbours were lent one after the other: one call for all of them
             let i = self.out[self.tail % OUT] as usize;
             let mut n = 0;
-            while self.tail < to && self.out[self.tail % OUT] as usize == i + n && (i + n) / RANGE == i / RANGE { self.tail += 1; if *self.st.add(i + n) & (COPY | 3) != COPY | OPEN { break; } *self.st.add(i + n) = *self.st.add(i + n) & !(COPY | 3) | PACKED; n += 1; }
+            while self.tail < to && self.out[self.tail % OUT] as usize == i + n && (i + n) / RANGE == i / RANGE {
+                self.tail += 1;
+                if *self.st.add(i + n) & (COPY | 3) != COPY | OPEN { break; }
+                for j in 0..GROUP {
+                    let s = self.st.add(i + n + j);
+                    *s = *s & !(COPY | 3) | if *self.at.add(i + n + j) == NO_AT { EMPTY } else { PACKED };
+                }
+                n += GROUP;
+            }
             if n == 0 { continue; }
             if !page::protect(self.addr(i), n * PAGE, 0) { page::die("cold memory: cannot lock pages\n"); }
             page::drop(self.addr(i), n * PAGE);
@@ -559,7 +724,7 @@ impl Cold {
     /// Pages i.. lost their contents.
     unsafe fn forget(&mut self, i: usize, n: usize) {
         self.upset(i, n);
-        for i in i..i + n { let s = self.st.add(i); if lends(i) && *s & COPY != 0 { *s = *s & !(COPY | 3) | PACKED; } if *s & 3 == PACKED { self.store.free(*self.at.add(i)); } if *s & 3 != OPEN { *s = *s & FLAGS | if *s & FILE == 0 { EMPTY } else if page::LAZY { OPEN } else { LOCKED }; } }
+        for i in i..i + n { let s = self.st.add(i); if lends(i) && *s & COPY != 0 { *s = *s & !(COPY | 3) | if *self.at.add(i) == NO_AT { EMPTY } else { PACKED }; } if *s & 3 == PACKED { self.store.free(*self.at.add(i)); } if *s & 3 != OPEN { *s = *s & FLAGS | if *s & FILE == 0 { EMPTY } else if page::LAZY { OPEN } else { LOCKED }; } }
     }
     /// These pages are not what they were before, or are locked anew. What `follow` has read of them does not count any more
     #[inline(always)]
@@ -567,11 +732,13 @@ impl Cold {
     /// There is no picture any more in these pages
     fn lose(&mut self, i: usize, n: usize) { for f in self.frames.iter_mut() { if f.i < i + n && f.i + f.n > i { *f = Default::default(); } } }
     /// How far the places of the guest are in use by now
-    fn theirs(&mut self) { self.n[2] = page::guest().1.min(RANGE); self.n[3] = page::ghosts().1.min(RANGE); let (a, n) = page::cage(); self.lo[4] = a; self.n[4] = n.min(RANGE); self.n[BLOCKS] = page::block_pages().1.min(RANGE); }
+    fn theirs(&mut self) { self.n[2] = down_g(page::guest().1.min(RANGE)); self.n[3] = down_g(page::ghosts().1.min(RANGE)); let (a, n) = page::cage(); self.lo[4] = a; self.n[4] = down_g(n.min(RANGE)); self.n[BLOCKS] = down_g(page::block_pages().1.min(RANGE)); }
     fn all(&self) -> usize { self.n.iter().sum() }
     /// The hands count the pages of all of them, one after the other.
     fn place(&self, mut h: usize) -> (usize, usize) { let mut k = 0; while k < RANGES - 1 && h >= self.n[k] { h -= self.n[k]; k += 1; } (k * RANGE + h, self.n[k] - h) }
     unsafe fn lock_pages(&mut self, i: usize, n: usize, rest: bool) {
+        let n = down_g(n);
+        if n == 0 { return; }
         self.upset(i, n);
         let less = if rest { 3 } else { 1 };
         if i >= GUEST { if (0..n).all(|k| *self.st.add(i + k) & MINE == 0) || !page::written(self.addr(i), n, self.inc) { return; } } else if !page::there(self.addr(i), n, self.inc) { return; }
@@ -591,6 +758,29 @@ impl Cold {
             }
         }
         let mut from = usize::MAX;
+        if GROUP > 1 {
+            for k in (0..=n).step_by(GROUP) {
+                let mut take = false;
+                if k < n {
+                    for j in 0..GROUP { if *self.st.add(i + k + j) & 3 == PACKED && *self.st.add(i + k + j) & HOT != 0 { *self.st.add(i + k + j) -= HEAT; } }
+                    let f0 = *self.st.add(i + k) & FLAGS;
+                    let eligible = (0..GROUP).all(|j| {
+                        let s = *self.st.add(i + k + j);
+                        *self.inc.add(k + j) & 1 != 0 && s & 3 == OPEN && (i < GUEST || s & MINE != 0) && !(lends(i) && s & COPY != 0) && s & FLAGS == f0
+                    });
+                    if eligible {
+                        if (0..GROUP).any(|j| *self.st.add(i + k + j) & HOT >= HEAT * less) {
+                            for j in 0..GROUP { let s = self.st.add(i + k + j); if *s & HOT >= HEAT * less { *s -= HEAT * less; } }
+                        } else if !java || (0..GROUP).all(|j| noted[k + j]) {
+                            for j in 0..GROUP { let s = self.st.add(i + k + j); *s = *s & FLAGS | LOCKED; }
+                            take = true;
+                        }
+                    }
+                }
+                if take { if from == usize::MAX { from = k; } } else if from != usize::MAX { if !page::protect(self.addr(i + from), (k - from) * PAGE, 0) { page::die("cold memory: cannot lock pages\n"); } from = usize::MAX; }
+            }
+            return;
+        }
         for k in 0..=n {
             let mut take = false;
             // so long ago that it does not count any more
@@ -603,9 +793,86 @@ impl Cold {
         }
     }
     unsafe fn pack_pages(&mut self, i: usize, n: usize) {
+        let n = down_g(n);
+        if n == 0 { return; }
         // drop pages in runs: one call for many
         let mut from = usize::MAX;
         let (sec, soon) = (self.sec(), self.soon());
+        if GROUP > 1 {
+            let out_base = self.buf.add(OS_PAGE + SLACK);
+            for g in (0..=n).step_by(GROUP) {
+                let mut gone = false;
+                if g < n && (0..GROUP).all(|j| *self.st.add(i + g + j) & 3 == LOCKED) {
+                    let a = self.addr(i + g);
+                    let mut ok_read = true;
+                    page::show(a);
+                    if !page::copy(a, self.buf) { ok_read = false; }
+                    page::hide(a);
+                    let mut kinds = [(0u8, 0usize, 0u32); GROUP]; // (0=hard, 1=zero, 2=small), len, sum
+                    let mut all_fit = ok_read;
+                    if ok_read {
+                        for j in 0..GROUP {
+                            let s = *self.st.add(i + g + j);
+                            let sub = self.buf.add(j * PAGE);
+                            if i / RANGE == BLOCKS { tinydroid_core::a64::blocks::holes(a + j * PAGE, sub); }
+                            let dst = out_base.add(j * (MOST + SLACK));
+                            let same;
+                            if std::slice::from_raw_parts(sub as *const u64, PAGE / 8).iter().all(|v| *v == 0) && s & FILE == 0 {
+                                kinds[j] = (1, 0, 0);
+                            } else if { same = sum(sub); same == *self.at.add(i + g + j) } {
+                                kinds[j] = (0, 0, same);
+                                all_fit = false;
+                            } else if let Some(l) = small(i + g + j, sub, dst, MOST) {
+                                kinds[j] = (2, l, same);
+                            } else {
+                                kinds[j] = (0, 0, same);
+                                all_fit = false;
+                            }
+                        }
+                    }
+                    if all_fit {
+                        let mut placed = [NO_AT; GROUP];
+                        let mut stored = true;
+                        for j in 0..GROUP {
+                            if kinds[j].0 == 2 {
+                                let at = self.store.put(&[(i + g + j) as u32], out_base.add(j * (MOST + SLACK)), kinds[j].1, sec, false);
+                                if at == u32::MAX { stored = false; break; }
+                                placed[j] = at;
+                            }
+                        }
+                        if stored {
+                            for j in 0..GROUP {
+                                let s = self.st.add(i + g + j);
+                                if kinds[j].0 == 1 {
+                                    *s = *s & FLAGS | EMPTY;
+                                    self.count.empty += 1;
+                                } else {
+                                    *self.at.add(i + g + j) = placed[j];
+                                    *s = *s & FLAGS | PACKED;
+                                    self.count.packed += 1;
+                                    self.wait = self.wait.min(soon);
+                                }
+                            }
+                            gone = true;
+                        } else {
+                            for at in placed { if at != NO_AT { self.store.free(at); } }
+                        }
+                    }
+                    if !gone {
+                        let p = if *self.st.add(i + g) & RO != 0 { 1 } else { 3 };
+                        if !page::protect(a, OS_PAGE, p) { page::die("cold memory: cannot open pages\n"); }
+                        for j in 0..GROUP {
+                            let s = self.st.add(i + g + j);
+                            *s = *s & FLAGS | HOTTEST | OPEN;
+                            *self.at.add(i + g + j) = kinds[j].2;
+                            self.count.hard += 1;
+                        }
+                    }
+                }
+                if gone { if from == usize::MAX { from = g; } } else if from != usize::MAX { page::drop(self.addr(i + from), (g - from) * PAGE); from = usize::MAX; }
+            }
+            return;
+        }
         for k in 0..=n {
             let mut gone = false;
             if k < n && *self.st.add(i + k) & 3 == LOCKED {
@@ -701,14 +968,15 @@ impl Cold {
     }
     /// How many pages did it get to?
     unsafe fn walk(&mut self, second: bool, n: usize, rest: bool, dose: std::time::Duration) -> usize {
-        let (all_of, t, mut n) = (n, std::time::Instant::now(), n);
+        let (all_of, t, mut n) = (down_g(n), std::time::Instant::now(), down_g(n));
         while n > 0 && (!second || t.elapsed() < dose) {
             let all = self.all();
             let mut h = if second { self.second } else { self.first };
             if h >= all { h = 0; if !second { self.was = std::mem::take(&mut self.here); } }
             let (i, room) = self.place(h);
             // packing one page takes up to 30 microseconds
-            let k = n.min(room).min(if !second { 512 } else if dose < DOSE { 16 } else { 128 });
+            let k = down_g(n.min(room).min(if !second { 512 } else if dose < DOSE { 16 } else { 128 }));
+            if k == 0 { break; }
             if second { self.pack_pages(i, k); self.second = h + k; } else { self.lock_pages(i, k, rest); self.first = h + k; }
             n -= k;
             // somebody on another hand may be waiting for a page
@@ -741,7 +1009,7 @@ fn helped() -> bool {
 static BELL: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
 fn ring() { *BELL.0.lock().unwrap_or_else(|e| e.into_inner()) = true; BELL.1.notify_one(); }
 fn follow() {
-    let room = page::grab(PAGE + SLACK + LOAD * SLOT);
+    let room = page::grab(OS_PAGE + SLACK + LOAD * SLOT);
     if room == 0 { page::die("cold memory: no room for the packer\n"); }
     // when `squeezing` has more to do
     let mut next: Option<std::time::Instant> = None;
@@ -758,7 +1026,7 @@ fn follow() {
             *g = false;
         }
         let t = std::time::Instant::now();
-        while unsafe { portion(room as *mut u8, (room + PAGE + SLACK) as *mut u8) } {}
+        while unsafe { portion(room as *mut u8, (room + OS_PAGE + SLACK) as *mut u8) } {}
         for _ in 0..200 { after_others(); let more = ON.load(Ordering::Relaxed) && unsafe { let c = &mut *C; c.store.dead * 24 > c.store.held && c.tidy() }; release(); if !more { break; } }
         let busy = t.elapsed().as_nanos() as u64;
         // (not only when something is old: whatever is packed before that takes twice the room)
@@ -786,16 +1054,17 @@ unsafe fn portion(buf: *mut u8, out: *mut u8) -> bool {
         // (whoever has come back for a page of these has it open, and it stays so)
         let now = c.clock();
         if let Some(q) = c.eager.iter_mut().find(|q| q.1 != 0 && q.2 <= now) {
-            let (i, n) = (q.0, q.1.min(LOAD));
+            let (i, n) = (q.0, down_g(q.1.min(LOAD)));
             *q = (i + n, q.1 - n, 0);
-            break (i, n);
+            if n > 0 { break (i, n); }
         }
-        if c.owe == 0 { release(); return false; }
+        if c.owe < GROUP { c.owe = 0; release(); return false; }
         if c.second >= all { c.second = 0; }
         let (i, room) = c.place(c.second);
-        let k = room.min(c.owe).min(512);
-        let j = (0..k).find(|j| *c.st.add(i + j) & 3 == LOCKED).unwrap_or(k);
-        let n = (k - j).min(LOAD);
+        let k = down_g(room.min(c.owe).min(512));
+        if k == 0 { c.second = (c.second + room).min(all); c.owe = c.owe.saturating_sub(room); continue; }
+        let j = (0..k).step_by(GROUP).find(|j| *c.st.add(i + j) & 3 == LOCKED).unwrap_or(k);
+        let n = down_g((k - j).min(LOAD));
         c.second += j + n;
         c.owe -= j + n;
         if n > 0 { break (i + j, n); }
@@ -806,6 +1075,82 @@ unsafe fn portion(buf: *mut u8, out: *mut u8) -> bool {
     let (a, st) = (c.addr(i), c.st);
     let mut is = [Is::Not; LOAD];
     let mut was = [(0u8, 0u32); LOAD];
+    if GROUP > 1 {
+        for g in (0..n).step_by(GROUP) {
+            if (0..GROUP).all(|j| *st.add(i + g + j) & 3 == LOCKED) {
+                for j in 0..GROUP { is[g + j] = Is::Locked; was[g + j] = (*st.add(i + g + j), *c.at.add(i + g + j)); }
+                page::show(a + g * PAGE);
+            }
+        }
+        c.hand = (i, i + n);
+        release();
+        for g in (0..n).step_by(GROUP) {
+            if !matches!(is[g], Is::Locked) { continue; }
+            if (0..GROUP).any(|j| st.add(i + g + j).read_volatile() & 3 != LOCKED) || !page::copy(a + g * PAGE, buf) {
+                for j in 0..GROUP { is[g + j] = Is::Not; }
+                continue;
+            }
+            for j in 0..GROUP {
+                let sub = buf.add(j * PAGE);
+                if i / RANGE == BLOCKS { tinydroid_core::a64::blocks::holes(a + (g + j) * PAGE, sub); }
+                is[g + j] = if was[g + j].0 & FILE == 0 && std::slice::from_raw_parts(sub as *const u64, PAGE / 8).iter().all(|v| *v == 0) { Is::Zero }
+                    else { let s = sum(sub); if s == was[g + j].1 { Is::Hard(s) } else { small(i + g + j, sub, out.add((g + j) * SLOT), MOST).map_or(Is::Hard(s), Is::Small) } };
+            }
+        }
+        after_others();
+        let c = &mut *C;
+        let sure = c.hand == (i, i + n);
+        let (sec, soon) = (c.sec(), c.soon());
+        c.hand = (0, 0);
+        let mut from = usize::MAX;
+        for g in (0..=n).step_by(GROUP) {
+            let mut gone = false;
+            if g < n && was[g].0 != 0 && (0..GROUP).all(|j| *st.add(i + g + j) & 3 == LOCKED) {
+                let all_fit = sure && (0..GROUP).all(|j| matches!(is[g + j], Is::Zero | Is::Small(_)));
+                let any_hard = sure && (0..GROUP).any(|j| matches!(is[g + j], Is::Hard(_)));
+                if all_fit {
+                    let mut placed = [NO_AT; GROUP];
+                    let mut ok = true;
+                    for j in 0..GROUP {
+                        if let Is::Small(l) = is[g + j] {
+                            let at = c.store.put(&[(i + g + j) as u32], out.add((g + j) * SLOT), l, sec, false);
+                            if at == u32::MAX { ok = false; break; }
+                            placed[j] = at;
+                        }
+                    }
+                    if ok {
+                        for j in 0..GROUP {
+                            let s = st.add(i + g + j);
+                            if matches!(is[g + j], Is::Zero) { *s = *s & FLAGS | EMPTY; c.count.empty += 1; }
+                            else { *c.at.add(i + g + j) = placed[j]; *s = *s & FLAGS | PACKED; c.count.packed += 1; c.wait = c.wait.min(soon); }
+                        }
+                        gone = true;
+                    } else {
+                        for at in placed { if at != NO_AT { c.store.free(at); } }
+                        let p = if *st.add(i + g) & RO != 0 { 1 } else { 3 };
+                        if page::protect(a + g * PAGE, OS_PAGE, p) {
+                            for j in 0..GROUP { let s = st.add(i + g + j); *s = *s & FLAGS | HOTTEST | OPEN; *c.at.add(i + g + j) = 0; c.count.hard += 1; }
+                        }
+                    }
+                } else if any_hard {
+                    let p = if *st.add(i + g) & RO != 0 { 1 } else { 3 };
+                    if page::protect(a + g * PAGE, OS_PAGE, p) {
+                        for j in 0..GROUP {
+                            let s = st.add(i + g + j);
+                            *s = *s & FLAGS | HOTTEST | OPEN;
+                            *c.at.add(i + g + j) = match is[g + j] { Is::Hard(v) => v, _ => 0 };
+                            c.count.hard += 1;
+                        }
+                    }
+                } else {
+                    page::hide(a + g * PAGE);
+                }
+            }
+            if gone { if from == usize::MAX { from = g; } } else if from != usize::MAX { page::drop(a + from * PAGE, (g - from) * PAGE); from = usize::MAX; }
+        }
+        release();
+        return true;
+    }
     for k in 0..n { let s = *st.add(i + k); if s & 3 == LOCKED { is[k] = Is::Locked; was[k] = (s, *c.at.add(i + k)); page::show(a + k * PAGE); } }
     c.hand = (i, i + n);
     release();
@@ -927,13 +1272,13 @@ pub fn start(java: usize) {
     unsafe {
         let lo = match page::prepare() { Some(a) => a, None => return };
         let c = page::grab(std::mem::size_of::<Cold>() + PAGE) as *mut Cold;
-        let (st, at, buf, store, chunks) = (page::grab(RANGE * RANGES), page::grab(RANGE * RANGES * 4), page::grab(PAGE * (4 + ROW) + SLACK), page::reserve(CHUNKS * CHUNK), page::grab(CHUNKS * std::mem::size_of::<Chunk>()));
+        let (st, at, buf, store, chunks) = (page::grab(RANGE * RANGES), page::grab(RANGE * RANGES * 4), page::grab(PAGE * (8 + ROW) + SLACK), page::reserve(CHUNKS * CHUNK), page::grab(CHUNKS * std::mem::size_of::<Chunk>()));
         let (four, seqs, work) = (page::grab(MANY * PAGE + SLACK), page::grab(std::mem::size_of::<Seqs>()), page::grab(WORK));
         if let Some(s) = std::env::var("TINYDROID_OLD").ok().and_then(|s| s.parse().ok()) { OLD.store(s, Ordering::Relaxed); }
         if let Some(s) = std::env::var("TINYDROID_JAVA").ok().and_then(|s| s.parse().ok()) { JAVA.store(s, Ordering::Relaxed); }
         if c.is_null() || [st, at, buf, store, chunks, four, seqs, work].contains(&0) { return; }
         c.write(Cold {
-            lo: [lo, java, page::guest().0, page::ghosts().0, 0, page::block_pages().0], n: [0; RANGES], st: st as *mut u8, at: at as *mut u32, first: 0, second: 0, walked: 0, seen: (0, 0, 0), slow: 1, warm: 3 * HEAT, swept: 0, pain: 0, since: 0, last: 0, buf: buf as *mut u8, inc: (buf + PAGE * 3) as *mut u8,
+            lo: [lo, java, page::guest().0, page::ghosts().0, 0, page::block_pages().0], n: [0; RANGES], st: st as *mut u8, at: at as *mut u32, first: 0, second: 0, walked: 0, seen: (0, 0, 0), slow: 1, warm: 3 * HEAT, swept: 0, pain: 0, since: 0, last: 0, buf: buf as *mut u8, inc: (buf + PAGE * 7) as *mut u8,
             store: Store { mem: store as *mut u8, chunks: chunks as *mut Chunk, top: 0, spare: NONE, open: [NONE; 4], bytes: 0, held: 0, dead: 0, busy: [u32::MAX; MANY], group: (u32::MAX, 0), four: four as *mut u8, seqs: seqs as *mut Seqs }, count: Count::default(), odd: (0, 0, 0), redo: usize::MAX, third: 0, old: false, wait: 0, born: std::time::Instant::now(), work: work as *mut u8, out: [0; OUT], lent: 0, tail: 0, mark: 0, here: [0; RANGES], was: [0; RANGES], eager: [(0, 0, 0); 16], woke: [0; WOKE], wokes: 0, learn: 0, wakes: 0, due: [0; WOKE], dues: (0, 0), due_at: 0, frames: [Frame::default(); FRAMES], owe: 0, hand: (0, 0), toil: 0, busy: 0,
         });
         C = c;
@@ -995,7 +1340,7 @@ pub fn end() { if ON.swap(false, Ordering::Relaxed) { unsafe { page::drop((*C).s
 #[cfg(windows)]
 pub fn alone(f: impl FnOnce()) { hold(); f(); release(); }
 /// Nothing is packed any more on the other thread: somebody is about to give everything away.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn halt() { if on() { hold(); HELP.store(NEVER, Ordering::Relaxed); unsafe { ((*C).owe, (*C).hand) = (0, (0, 0)); } release(); } }
 /// Somebody is about to read all of this, a photo that is drawn. What is packed comes back for a fraction of what a fault for each page would cost.
 /// True: most of that is packed, or about to be, and stays so, and whoever wants it asks `read` for one part after the other. Only if he says that he can do so (`lines`).
@@ -1012,7 +1357,7 @@ fn need(a: usize, n: usize, lines: bool) -> bool {
     let (closed, often) = l.iter().filter(|s| *s & 3 != OPEN).fold((0, 0), |t, s| (t.0 + 1, t.1 + (s & HOT > OFTEN) as usize));
     // (what is only locked is there with one call: a new photo that is seen now)
     let through = lines && closed * 8 > l.len() && l.iter().filter(|s| *s & 3 == LOCKED).count() * 2 < closed;
-    let (from, to) = match l.iter().position(|s| *s & 3 != OPEN) { Some(k) if through => (i + k, e.min(i + k + GENTLE)), _ => (i, e) };
+    let (from, to) = match l.iter().position(|s| *s & 3 != OPEN) { Some(k) if through => (down_g(i + k), (e.min(i + k + GENTLE) | (GROUP - 1)).min((i / RANGE) * RANGE + c.n[i / RANGE] - 1)), _ => (down_g(i), (e | (GROUP - 1)).min((i / RANGE) * RANGE + c.n[i / RANGE] - 1)) };
     if through && often * 2 < closed { return true; }
     hold();
     unsafe { c.need(from, to); }
@@ -1026,24 +1371,25 @@ fn soon(a: usize, n: usize, wait: bool) {
     #[cfg(feature = "trace")]
     if TRAIL.on() { return; }
     let c = unsafe { &mut *C };
-    let (a, e) = ((a + PAGE - 1) & !(PAGE - 1), (a + n) & !(PAGE - 1));
+    let (a, e) = (up_os(a), down_os(a + n));
     let (Some(i), Some(l)) = (c.index(a), c.index(e.wrapping_sub(PAGE))) else { return };
     if e <= a || i / RANGE != l / RANGE || !matches!(i / RANGE, 0 | 3) { return; }
     hold();
     unsafe {
         let Some(q) = c.eager.iter().position(|q| q.1 == 0) else { release(); return };
-        let all = std::slice::from_raw_parts_mut(c.st.add(i), l + 1 - i);
+        let all = std::slice::from_raw_parts_mut(c.st.add(i), down_g(l + 1 - i));
+        if all.is_empty() { release(); return; }
         if !wait {
             let (mut k, mut any) = (0, false);
             while k < all.len() {
-                let m = all[k..].iter().take_while(|s| **s & (COPY | 3) == OPEN).count();
+                let m = down_g(all[k..].iter().take_while(|s| **s & (COPY | 3) == OPEN).count());
                 if m > 0 && page::protect(a + k * PAGE, m * PAGE, 0) { c.upset(i + k, m); for s in &mut all[k..k + m] { *s = *s & FLAGS | LOCKED; } any = true; }
-                k += m.max(1);
+                k += m.max(GROUP);
             }
             if any { c.eager[q] = (i, all.len(), c.clock()); }
         }
         // new ones only: nothing of them is anywhere else
-        else if all.iter().all(|s| *s & (COPY | 3) == OPEN) && page::protect(a, e - a, 0) {
+        else if all.iter().all(|s| *s & (COPY | 3) == OPEN) && page::protect(a, all.len() * PAGE, 0) {
             c.upset(i, all.len());
             for s in all.iter_mut() { *s = *s & FLAGS | LOCKED; }
             c.eager[q] = (i, all.len(), c.clock() + WAIT);
@@ -1140,16 +1486,18 @@ pub fn look(a: usize, n: usize) {
 /// Whole pages of a big block, by what they are: those that are locked, packed or lent forget their contents and open, `open(from, bytes)` is for
 /// all others. False if there is not enough memory.
 fn runs(a: usize, e: usize, open: impl Fn(usize, usize) -> bool) -> bool {
+    let (a, e) = (up_os(a), down_os(e));
+    if e <= a { return true; }
     let mut ok = true;
     hold();
     unsafe {
         let c = &mut *C;
-        let is = |c: &Cold, p: usize| c.index(p).is_some_and(|i| { let s = *c.st.add(i); s & 3 != OPEN || lends(i) && s & COPY != 0 });
+        let is = |c: &Cold, p: usize| (0..GROUP).any(|k| c.index(p + k * PAGE).is_some_and(|i| { let s = *c.st.add(i); s & 3 != OPEN || lends(i) && s & COPY != 0 }));
         let mut p = a;
         while p < e {
             let s = is(c, p);
-            let mut q = p + PAGE;
-            while q < e && is(c, q) == s { q += PAGE; }
+            let mut q = p + OS_PAGE;
+            while q < e && is(c, q) == s { q += OS_PAGE; }
             if s {
                 let mut x = p;
                 while x < q { let i = c.index(x).unwrap(); c.forget(i, 1); let s = c.st.add(i); *s = *s & FLAGS | HEAT | OPEN; x += PAGE; }
@@ -1166,16 +1514,25 @@ fn runs(a: usize, e: usize, open: impl Fn(usize, usize) -> bool) -> bool {
 /// some megabytes, and what its decoder needs in between is as much again.
 pub fn spare(p: usize, n: usize) {
     // the allocator writes a few words to both ends of what is free
-    let (a, e) = ((p + 64 + PAGE - 1) & !(PAGE - 1), (p + n).saturating_sub(64) & !(PAGE - 1));
+    let (a, e) = (up_os(p + 64), down_os((p + n).saturating_sub(64)));
     if e <= a || !on() || STILL.load(Ordering::Relaxed) { return; }
     runs(a, e, |a, n| { page::blank(a, n); true });
 }
 /// Open pages, or pages that were packed, on which there is no block of the app any more (blocks.rs)
-pub fn vacate(a: usize, n: usize) { if on() { runs(a, a + n, |a, n| { page::blank(a, n); true }); } else { page::blank(a, n); } }
+pub fn vacate(a: usize, n: usize) {
+    if !on() { page::blank(a, n); return; }
+    if GROUP == 1 { runs(a, a + n, |a, n| { page::blank(a, n); true }); return; }
+    let e = a + n;
+    let (s, q) = (up_os(a), down_os(e));
+    if q > s { runs(s, q, |a, n| { page::blank(a, n); true }); }
+    for (x, y) in if q >= s { [(a, s), (q, e)] } else { [(a, e), (0, 0)] } {
+        if y > x { touch(x, y - x); unsafe { std::ptr::write_bytes(x as *mut u8, 0, y - x); } }
+    }
+}
 /// A big block was just handed out, and what was in there does not matter: whoever fills it need not ask for one page after the other. `zero`: it
 /// is to be zeros, which are not written; so what nobody writes to takes no memory. False if there is not enough of it.
 pub fn fresh(p: usize, n: usize, zero: bool) -> bool {
-    let (a, e) = ((p + PAGE - 1) & !(PAGE - 1), (p + n) & !(PAGE - 1));
+    let (a, e) = (up_os(p), down_os(p + n));
     if zero { unsafe { if e <= a { std::ptr::write_bytes(p as *mut u8, 0, n); return true; } std::ptr::write_bytes(p as *mut u8, 0, a - p); std::ptr::write_bytes(e as *mut u8, 0, p + n - e); } }
     if e <= a { return true; }
     let open = |a, k| if zero { page::zero(a, k) } else { n < crate::big::BIG || page::ask(a, k) };
@@ -1186,12 +1543,12 @@ pub fn settle(java: Option<usize>) {
     if !ON.load(Ordering::Relaxed) { return; }
     unsafe {
         let c = &mut *C;
-        let n = (page::heap_end().saturating_sub(c.lo[0]) / PAGE).min(RANGE);
+        let n = down_g((page::heap_end().saturating_sub(c.lo[0]) / PAGE).min(RANGE));
         hold();
         if n < c.n[0] { c.upset(n, c.n[0] - n); }
         for i in n..c.n[0] { let s = c.st.add(i); if c.has(i) { c.store.free(*c.at.add(i)); } *s = OPEN; }
         c.n[0] = n;
-        if let Some(j) = java { c.n[1] = c.n[1].max((j / PAGE).min(RANGE)); }
+        if let Some(j) = java { c.n[1] = c.n[1].max(down_g((j / PAGE).min(RANGE))); }
         c.theirs();
         release();
     }
@@ -1337,13 +1694,13 @@ pub fn step(now: u64, round: u64, java: usize, rest: bool, most: u64) {
         // back for is left alone for a second, however many rounds that is
         c.warm = if short { 1_000_000_000u64.div_ceil(round).clamp(1, 7) as u8 } else { 3 } * HEAT;
         let dt = (now - c.last).min(round / 3);
-        if c.last == 0 || now - c.last > round * 2 { c.second = (c.first + all / 2) % all.max(1); }
+        if c.last == 0 || now - c.last > round * 2 { c.second = down_g((c.first + all / 2) % all.max(1)); }
         c.last = now;
         // what was lent a step ago or earlier; what there is no time for has to wait for the next step
         let to = if rest { c.lent } else { c.mark };
         c.collect_for(to, DOSE.min(std::time::Duration::from_nanos(most)));
         c.mark = c.lent;
-        let n = (all as u128 * dt as u128 / round.max(1) as u128) as usize;
+        let n = down_g((all as u128 * dt as u128 / round.max(1) as u128) as usize);
         // when there is nothing left it is better to wait once more than to take it from others
         let dose = if round <= 125_000_000 { DOSE * 2 } else { DOSE };
         // the hands stay as far apart as they are; where time is short they go in small steps, and both of them count. The first hand does not look at the
@@ -1487,7 +1844,7 @@ fn squeezing(most: u64, aside: bool) -> u64 {
     again
 }
 /// Memory that `squeeze` works with: it is given back every time
-const WORK: usize = ((2 * MANY + 1) * PAGE + 2 * SLACK + if std::mem::size_of::<Work>() > std::mem::size_of::<heap::Work>() { std::mem::size_of::<Work>() } else { std::mem::size_of::<heap::Work>() } + PAGE - 1) & !(PAGE - 1);
+const WORK: usize = ((2 * MANY + 1) * PAGE + 2 * SLACK + if std::mem::size_of::<Work>() > std::mem::size_of::<heap::Work>() { std::mem::size_of::<Work>() } else { std::mem::size_of::<heap::Work>() } + OS_PAGE - 1) & !(OS_PAGE - 1);
 /// Makes the dictionary for the Java heap (pack/heap.rs) once enough of it is packed, from pages all over it. Takes some 40 ms, so this is only for the thread
 /// that nobody waits for; what was packed before then follows (`redo`). True: it is there now, and was not before.
 unsafe fn own_way() -> bool {
@@ -1587,15 +1944,18 @@ pub fn relax() {
         let c = &mut *C;
         for r in 0..RANGES {
             let mut i = 0;
-            while i < c.n[r] {
+            while i + GROUP <= c.n[r] {
                 let f = *c.st.add(r * RANGE + i) & !HOT;
-                if f & 3 != LOCKED { i += 1; continue; }
+                if f & 3 != LOCKED { i += GROUP; continue; }
                 hold();
                 let mut n = 0;
-                while i + n < c.n[r] && n < 4096 && *c.st.add(r * RANGE + i + n) & !HOT == f { *c.st.add(r * RANGE + i + n) = f & !3 | HEAT | OPEN; n += 1; }
+                while i + n + GROUP <= c.n[r] && n < 4096 && (0..GROUP).all(|j| *c.st.add(r * RANGE + i + n + j) & !HOT == f) {
+                    for j in 0..GROUP { *c.st.add(r * RANGE + i + n + j) = f & !3 | HEAT | OPEN; }
+                    n += GROUP;
+                }
                 if n > 0 && !page::protect(c.addr(r * RANGE + i), n * PAGE, if f & RO != 0 { 1 } else { 3 }) { page::die("cold memory: cannot open pages\n"); }
                 release();
-                i += n.max(1);
+                i += n.max(GROUP);
             }
         }
     }
@@ -1696,7 +2056,7 @@ pub fn dump(folder: &str) {
     }
 }
 /// The same for the holes in the program's heap: what the allocator of glibc keeps of it, and in which pages. Goes from block to block
-#[cfg(all(feature = "trace", unix, target_pointer_width = "64"))]
+#[cfg(all(feature = "trace", target_os = "linux", target_pointer_width = "64"))]
 pub fn holes() -> String {
     if !on() { return String::new(); }
     let c = unsafe { &*C };
@@ -1772,20 +2132,49 @@ pub fn dropped(a: usize, n: usize) {
     if !ON.load(Ordering::Relaxed) { return; }
     let c = unsafe { &mut *C };
     for k in 0..RANGES {
-        let (x, y) = (a.max(c.lo[k]), (a + n).min(c.lo[k] + c.n[k] * PAGE));
-        if x < y { hold(); unsafe { c.forget(k * RANGE + (x - c.lo[k]) / PAGE, (y - x) / PAGE); } release(); }
+        let (x, y) = (up_os(a.max(c.lo[k])), down_os((a + n).min(c.lo[k] + c.n[k] * PAGE)));
+        if x < y {
+            hold();
+            unsafe {
+                if cfg!(target_os = "macos") {
+                    // macOS discard/blank remaps pages RW zero-on-demand, so state returns to OPEN (never lent COPY) rather than PROT_NONE EMPTY
+                    let (i, m) = (k * RANGE + (x - c.lo[k]) / PAGE, (y - x) / PAGE);
+                    c.upset(i, m);
+                    for j in i..i + m {
+                        let s = c.st.add(j);
+                        if c.has(j) { c.store.free(*c.at.add(j)); }
+                        let keep = if lends(j) { FLAGS & !COPY } else { FLAGS };
+                        *s = *s & keep | OPEN;
+                    }
+                } else {
+                    c.forget(k * RANGE + (x - c.lo[k]) / PAGE, (y - x) / PAGE);
+                }
+            }
+            release();
+        }
     }
 }
 
 // ---- what the guest has mapped ----
 fn pages(a: usize, n: usize) -> impl Iterator<Item = usize> { let l = unsafe { (*C).lo }; let at = |k: usize| if l[k] != 0 && a >= l[k] && a - l[k] < RANGE * PAGE { Some((k * RANGE, (a - l[k]) / PAGE)) } else { None }; let (s, i, m) = match at(2).or(at(3)).or(at(4)).or(at(BLOCKS)) { Some((s, i)) => (s, i, n.div_ceil(PAGE).min(RANGE - i)), None => (0, 0, 0) }; s + i..s + i + m }
 pub fn on() -> bool { ON.load(Ordering::Relaxed) }
+/// Open any non-open 16 KiB OS-page group partially overlapped by `[a, a + n)` so sibling 4 KiB mappings stay intact.
+#[inline]
+unsafe fn edge_open(c: &mut Cold, a: usize, n: usize) {
+    if GROUP == 1 || n == 0 { return; }
+    for p in [a, a + n - 1] {
+        if let Some(i) = c.index(p) {
+            let g = down_g(i);
+            if *c.st.add(g) & 3 != OPEN || lends(g) && *c.st.add(g) & COPY != 0 { c.open_group(g); }
+        }
+    }
+}
 /// The guest may use its pages like this from now on. `file`: a page that is dropped comes back from a
 /// file. `look`: its contents are its own, so they can be packed.
 pub fn guest(a: usize, n: usize, prot: i32, file: bool, look: bool) {
     if !on() { return; }
     hold();
-    unsafe { let c = &mut *C; c.theirs(); let f = if look && prot & 1 != 0 { MINE | if prot & 2 == 0 { RO } else { 0 } | if file { FILE } else { 0 } } else { 0 }; for i in pages(a, n) { c.upset(i, 1); *c.st.add(i) = f | OPEN; }
+    unsafe { let c = &mut *C; c.theirs(); edge_open(c, a, n); let f = if look && prot & 1 != 0 { MINE | if prot & 2 == 0 { RO } else { 0 } | if file { FILE } else { 0 } } else { 0 }; for i in pages(a, n) { c.upset(i, 1); *c.st.add(i) = f | OPEN; }
         if let (Some(i), true) = (c.index(a), n / PAGE >= LARGE) { if i / RANGE == 3 { c.lose(i, n / PAGE); if let Some(k) = c.frames.iter().position(|f| f.n == 0) { c.frames[k] = Frame { i, n: (n / PAGE).min(RANGE - i % RANGE), at: c.clock() + 500_000_000, ..Default::default() }; } } } }
     release();
 }
@@ -1793,13 +2182,65 @@ pub fn guest(a: usize, n: usize, prot: i32, file: bool, look: bool) {
 pub fn whole(a: usize, n: usize) {
     if !on() { return; }
     hold();
-    unsafe { let c = &mut *C; for i in pages(a, n) { if *c.st.add(i) & MINE != 0 && *c.st.add(i) & 3 != OPEN { c.open(i); } } }
+    unsafe { let c = &mut *C; for i in pages(a, n) { let s = *c.st.add(i); if s & MINE != 0 && (s & 3 != OPEN || lends(i) && s & COPY != 0) { c.open(i); } } }
     release();
 }
 /// These pages are not in use any more.
 pub fn gone(a: usize, n: usize) {
     if !on() { return; }
     hold();
-    unsafe { let c = &mut *C; if let Some(i) = c.index(a) { c.lose(i, n.div_ceil(PAGE)); } for i in pages(a, n) { c.upset(i, 1); let s = c.st.add(i); if c.has(i) { c.store.free(*c.at.add(i)); } *s = OPEN; } }
+    unsafe { let c = &mut *C; edge_open(c, a, n); if let Some(i) = c.index(a) { c.lose(i, n.div_ceil(PAGE)); } for i in pages(a, n) { c.upset(i, 1); let s = c.st.add(i); if c.has(i) { c.store.free(*c.at.add(i)); } *s = OPEN; } }
     release();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn group_alignment_invariants() {
+        assert_eq!(GROUP * PAGE, OS_PAGE);
+        assert_eq!(RANGE % GROUP, 0);
+        assert_eq!(LOAD % GROUP, 0);
+        assert_eq!(ROW % GROUP, 0);
+        assert_eq!(OUT % GROUP, 0);
+        assert_eq!(WORK % OS_PAGE, 0);
+        assert_eq!(down_g(GROUP * 3 + GROUP - 1), GROUP * 3);
+        assert_eq!(down_os(OS_PAGE * 2 + PAGE - 1), OS_PAGE * 2);
+        assert_eq!(up_os(OS_PAGE * 2 + 1), OS_PAGE * 3);
+    }
+    /// Live end-to-end test in a child process: lock, pack, drop to PROT_NONE, read-fault (lent), and write-fault back.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_pack_and_fault_roundtrip() {
+        let o = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["cold::tests::mac_pack_roundtrip_child", "--exact", "--ignored", "--nocapture"])
+            .output().unwrap();
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("1 passed"), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn mac_pack_roundtrip_child() {
+        let java = page::grab(2 << 20);
+        assert!(java != 0);
+        start(java);
+        assert!(on(), "cold::start did not activate");
+        let mut buf: Vec<u8> = (0..(256 << 10)).map(|i| ((i / 64) & 0xff) as u8).collect();
+        let sum0: u64 = buf.iter().map(|&b| b as u64).sum();
+        // advance both hands synchronously (no background thread needed) across enough steps to cool, lock, and pack
+        let mut now = 1_000_000_000u64;
+        for _ in 0..24 {
+            now += 500_000_000;
+            step(now, 1_000_000_000, 1 << 20, true, u64::MAX);
+        }
+        let (counts, bytes, _, _) = stats().unwrap();
+        assert!(counts[2] + counts[3] > 0 && bytes > 0, "expected packed pages, got counts={counts:?} bytes={bytes}");
+        // read fault -> unpack (may lend RO)
+        let sum1: u64 = buf.iter().map(|&b| b as u64).sum();
+        assert_eq!(sum0, sum1);
+        // write fault -> upgrade lent RO to RW without losing data
+        for b in buf.iter_mut().step_by(4096) { *b ^= 0x55; }
+        let sum2: u64 = buf.iter().map(|&b| b as u64).sum();
+        assert_ne!(sum2, sum0);
+    }
 }

@@ -106,21 +106,37 @@ static mut NONE: bool = false;
 // calls only come from one thread
 #[allow(static_mut_refs)]
 fn card() -> &'static mut Card { unsafe { CARD.as_mut().unwrap() } }
-/// Which arguments go into the registers for floats
+/// Which arguments go into the registers for floats, plus Darwin arm64 stack-packing tag in bits 8..10
 fn floats(n: &str) -> u16 {
-    match n {
+    let tail: u16 = match n {
+        "glBlitFramebuffer" | "glCopyImageSubData" => 1 << 8,
+        "glTexSubImage3D" | "glCompressedTexSubImage3D" => 2 << 8,
+        _ => 0,
+    };
+    let fl = match n {
         "glClearColor" | "glBlendColor" => 15, "glClearDepthf" | "glLineWidth" | "glSampleCoverage" | "glMinSampleShading" => 1, "glDepthRangef" | "glPolygonOffset" => 3, "glTexParameterf" | "glSamplerParameterf" | "glClearBufferfi" => 4, "glPrimitiveBoundingBox" => 255,
-        _ => { let (b, first) = if let Some(b) = n.strip_prefix("glProgramUniform") { (b, 2) } else if let Some(b) = n.strip_prefix("glUniform") { (b, 1) } else if let Some(b) = n.strip_prefix("glVertexAttrib") { (b, 1) } else { return 0 }; match b { "1f" => 1 << first, "2f" => 3 << first, "3f" => 7 << first, "4f" => 15 << first, _ => 0 } }
-    }
+        _ => { let (b, first) = if let Some(b) = n.strip_prefix("glProgramUniform") { (b, 2) } else if let Some(b) = n.strip_prefix("glUniform") { (b, 1) } else if let Some(b) = n.strip_prefix("glVertexAttrib") { (b, 1) } else { return tail }; match b { "1f" => 1 << first, "2f" => 3 << first, "3f" => 7 << first, "4f" => 15 << first, _ => 0 } }
+    };
+    fl | tail
 }
 /// Numbers and floats go separate ways here, as on the processors of phones.
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(all(target_os = "macos", target_arch = "aarch64"))))]
 unsafe fn raw(e: &Entry, a: &A) -> u64 { let (i, f) = (&a.i, &a.f); std::mem::transmute::<usize, unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, f32, f32, f32, f32, f32, f32, f32, f32) -> u64>(e.at)(i[0], i[1], i[2], i[3], i[4], i[5], i[6], i[7], i[8], i[9], i[10], i[11], i[12], i[13], i[14], i[15], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]) }
+/// On Apple Silicon macOS, stack arguments past x0..x7 are packed to their natural alignment (4 bytes for GLint/GLenum), not 8 bytes.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe fn raw(e: &Entry, a: &A) -> u64 {
+    let (i, f) = (&a.i, &a.f);
+    match e.fl >> 8 {
+        1 => std::mem::transmute::<usize, unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u32, u32, u32, u32, u32, u32, u32, u32, f32, f32, f32, f32, f32, f32, f32, f32) -> u64>(e.at)(i[0], i[1], i[2], i[3], i[4], i[5], i[6], i[7], i[8] as u32, i[9] as u32, i[10] as u32, i[11] as u32, i[12] as u32, i[13] as u32, i[14] as u32, i[15] as u32, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]),
+        2 => std::mem::transmute::<usize, unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u32, u32, u64, f32, f32, f32, f32, f32, f32, f32, f32) -> u64>(e.at)(i[0], i[1], i[2], i[3], i[4], i[5], i[6], i[7], i[8] as u32, i[9] as u32, i[10], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]),
+        _ => std::mem::transmute::<usize, unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, f32, f32, f32, f32, f32, f32, f32, f32) -> u64>(e.at)(i[0], i[1], i[2], i[3], i[4], i[5], i[6], i[7], i[8], i[9], i[10], i[11], i[12], i[13], i[14], i[15], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]),
+    }
+}
 /// On Windows each argument has its place, and the first four of them have a register of either kind.
 #[cfg(windows)]
 unsafe fn raw(e: &Entry, a: &A) -> u64 {
     let mut v = a.i;
-    if e.fl != 0 { let (mut i, mut f) = (0, 0); for (k, v) in v.iter_mut().enumerate() { if e.fl >> k & 1 != 0 { *v = a.f[f].to_bits() as u64; f += 1; } else { *v = a.i[i]; i += 1; } } }
+    if e.fl & 0xff != 0 { let (mut i, mut f) = (0, 0); for (k, v) in v.iter_mut().enumerate() { if e.fl >> k & 1 != 0 { *v = a.f[f].to_bits() as u64; f += 1; } else { *v = a.i[i]; i += 1; } } }
     macro_rules! go { ($a:ty, $b:ty, $c:ty, $d:ty) => { std::mem::transmute::<usize, unsafe extern "system" fn($a, $b, $c, $d, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64>(e.at)(<$a as Slot>::of(v[0]), <$b as Slot>::of(v[1]), <$c as Slot>::of(v[2]), <$d as Slot>::of(v[3]), v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]) } }
     match e.fl & 15 { 0 => go!(u64, u64, u64, u64), 1 => go!(f32, u64, u64, u64), 2 => go!(u64, f32, u64, u64), 3 => go!(f32, f32, u64, u64), 4 => go!(u64, u64, f32, u64), 6 => go!(u64, f32, f32, u64), 12 => go!(u64, u64, f32, f32), 14 => go!(u64, f32, f32, f32), _ => go!(f32, f32, f32, f32) }
 }
@@ -767,3 +783,27 @@ static OWN: &[Named] = &[
     ("glGetProgramiv", |c, a| { if matches!(a.u(1), 0x8741) { w32(a.p(2), 0, 0); return 0; } pass(c, a) }), ("glGetProgramBinary", |c, _| c.fail(INVALID_OPERATION)), ("glShaderBinary", |c, _| c.fail(INVALID_ENUM)), ("glProgramParameteri", |c, a| if a.u(1) == 0x8257 { 0 } else { pass(c, a) }),
     ("glGetFixedv", |c, _| c.fail(INVALID_ENUM)), ("glClear", |c, a| pass(c, a)), ("glMaxShaderCompilerThreadsKHR", |_, _| 0),
 ];
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod tests {
+    use super::*;
+    extern "C" fn blit_like(_: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, mask: u32, filter: u32) -> u64 {
+        (mask as u64) | ((filter as u64) << 32)
+    }
+    extern "C" fn sub3d_like(_: u32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, fmt: u32, ty: u32, ptr: usize) -> u64 {
+        (fmt as u64) ^ ((ty as u64) << 16) ^ (ptr as u64).rotate_left(7)
+    }
+    #[test]
+    fn darwin_arm64_packed_stack_gl_args() {
+        let mut a = A { i: [0; 16], f: [0.; 16] };
+        a.i[8] = 0x4000;
+        a.i[9] = 0x2601;
+        let e = Entry { at: blit_like as *const () as usize, fl: floats("glBlitFramebuffer"), own: None };
+        assert_eq!(unsafe { raw(&e, &a) }, 0x4000 | (0x2601u64 << 32));
+        a.i[8] = 0x1908;
+        a.i[9] = 0x1401;
+        a.i[10] = 0x0000_1234_5678_9ab0;
+        let e2 = Entry { at: sub3d_like as *const () as usize, fl: floats("glTexSubImage3D"), own: None };
+        assert_eq!(unsafe { raw(&e2, &a) }, 0x1908 ^ (0x1401u64 << 16) ^ 0x0000_1234_5678_9ab0u64.rotate_left(7));
+    }
+}

@@ -70,3 +70,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo build --release -p tinydroid-web --target wasm32-unknown-unknown
+
+  macos:
+    if: ${{ !github.event.repository.private }}
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: plutil -lint tools/mac/entitlements.plist
+      - run: bash tools/mac/angle.sh
+      - run: cargo test --profile quick -p tinydroid-core --lib && cargo test --profile quick -p tinydroid
+      - run: cargo build --release -p tinydroid --no-default-features
+      - run: rustup target add x86_64-apple-darwin && cargo build --profile quick -p tinydroid --target x86_64-apple-darwin
+      - name: smoke-test .app bundle, codesign and .dmg packaging
+        run: |
+          mkdir -p target/smoke-img/system
+          TINYDROID_BIN_X64=target/x86_64-apple-darwin/quick/tinydroid bash tools/mac/bundle.sh target/smoke-img target/Smoke.app
+          plutil -lint target/Smoke.app/Contents/Info.plist
+          lipo -info target/Smoke.app/Contents/MacOS/tinydroid
+          codesign --verify --deep --strict target/Smoke.app
+          bash tools/mac/dmg.sh target/Smoke.app target/Smoke.dmg
+          rm -rf target/smoke-img target/Smoke.app target/Smoke.dmg

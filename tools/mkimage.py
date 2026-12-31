@@ -280,16 +280,22 @@ def der(d, o):
     return d[o], p, p + n
 def add_certs(store, mozilla):
     """The image is of 2020. Add the root certificates that are trusted today and not in it; none of the old ones goes.
-    They are Mozilla's list as the package ca-certificates of Debian and Ubuntu has it (MPL 2.0), from its own folder:
-    what an administrator has added to this computer lies elsewhere and does not get in."""
-    if not os.path.isdir(mozilla): print(f'  no root certificates in {mozilla}: the package ca-certificates is missing'); return
+    They are Mozilla's list as the package ca-certificates of Debian and Ubuntu has it (MPL 2.0), from its own folder
+    (or macOS's built-in SystemRootCertificates keychain on Darwin): what an administrator has added lies elsewhere and does not get in."""
     def load(f):
         m = re.search(rb'-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----', open(f, 'rb').read(), re.S)
         return base64.b64decode(m[1]) if m else None
+    certs = []
+    if os.path.isdir(mozilla):
+        certs = [c for f in sorted(os.listdir(mozilla)) if f.endswith('.crt') for c in [load(os.path.join(mozilla, f))] if c is not None]
+    elif sys.platform == 'darwin':
+        r = subprocess.run(['security', 'find-certificate', '-a', '-p', '/System/Library/Keychains/SystemRootCertificates.keychain'], capture_output=True)
+        certs = [base64.b64decode(m) for m in re.findall(rb'-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----', r.stdout, re.S)]
+    else:
+        print(f'  no root certificates in {mozilla}: the package ca-certificates is missing'); return
     have = {load(os.path.join(store, f)) for f in os.listdir(store)}; n = 0
-    for f in sorted(os.listdir(mozilla)):
-        c = load(os.path.join(mozilla, f)) if f.endswith('.crt') else None
-        if c is None or c in have: continue
+    for c in certs:
+        if c in have: continue
         # the name of the file is what the system looks for: a hash of the subject, as OpenSSL made it once
         _, o, _ = der(c, 0); _, o, _ = der(c, o)
         k, _, e = der(c, o)

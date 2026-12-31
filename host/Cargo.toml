@@ -17,6 +17,6 @@ tinydroid-core = { path = "../core", default-features = false }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# win/heap.rs looks into its blocks, so this has to be the very version that was checked
-[target.'cfg(windows)'.dependencies]
+# win/heap.rs and mac/heap.rs look into its blocks, so this has to be the very version that was checked
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 dlmalloc = "=0.2.13"

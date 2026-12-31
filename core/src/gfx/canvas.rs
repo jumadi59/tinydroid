@@ -412,7 +412,7 @@ impl Ren {
             }
         }
         self.settle();
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if quick::can(mode) {
             if let Some(p) = self.place(a, y, b - a) {
                 unsafe { match src { Src::Solid(c) => quick::mix(p, &[c], 0, cov, mode), Src::Row(px) => quick::mix(p, &px[off..off + n], 1, cov, mode) } }
@@ -1087,13 +1087,13 @@ pub fn done() { SPARE.with(|s| *s.borrow_mut() = vec![]); super::paint::still();
 /// `n` pixels of one colour
 #[inline]
 unsafe fn dye(p: *mut u32, n: usize, c: u32) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if n >= 16 && super::wide::have() { return super::wide::dye(p, n, c); }
     if p as usize & 3 == 0 { std::slice::from_raw_parts_mut(p, n).fill(c) } else { for i in 0..n { p.add(i).write_unaligned(c) } }
 }
 /// One colour that lets something through, on top of `n` pixels
 unsafe fn wide(p: *mut u32, n: usize, c: u32) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if super::wide::have() && n >= 8 { let k = super::wide::veil(p, n, c); return wide_(p.add(k), n - k, c); }
     wide_(p, n, c)
 }
@@ -1181,12 +1181,34 @@ mod quick {
     #[inline(always)]
     pub unsafe fn kind(v: __m128i) -> (bool, bool) { (_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(-1))) & 0x8888 == 0x8888, _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) == 0xffff) }
 }
+#[cfg(target_arch = "aarch64")]
+mod quick {
+    fn parts(mode: u8) -> Option<(u8, u8)> { Some(match mode { 0 => (0, 0), 1 => (1, 0), 4 => (3, 1), 5 => (2, 0), 6 => (0, 2), 7 => (3, 0), 8 => (0, 3), 9 => (2, 3), 10 => (3, 2), 11 => (3, 3), 12 => (1, 1), _ => return None }) }
+    pub fn can(mode: u8) -> bool { parts(mode).is_some() || mode == 13 }
+    pub unsafe fn mix(p: *mut u32, s: &[u32], step: usize, cov: &[u8], mode: u8) {
+        let n = cov.len();
+        let (fs, fd) = parts(mode).unwrap_or((0, 0));
+        let mut i = if super::super::wide::have() && n >= 4 { super::super::wide::meet(p, s, step, cov, mode, (fs, fd)) } else { 0 };
+        while i < n {
+            let k = cov[i] as u32;
+            if k != 0 {
+                let d = p.add(i).read_unaligned();
+                let r = super::blend(mode, s[i * step], d);
+                p.add(i).write_unaligned(if k == 255 { r } else { super::lerp(d, r, k + (k >> 7)) });
+            }
+            i += 1;
+        }
+    }
+}
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn cov4(cov: &[u8], i: usize) -> u32 { (cov.as_ptr().add(i) as *const u32).read_unaligned() }
 /// A colour goes on top of a line, as much as `cov` says.
 unsafe fn tint(p: *mut u32, cov: &[u8], c: u32) {
     let n = cov.len();
     let mut i = 0;
+    #[cfg(target_arch = "aarch64")]
+    if super::wide::have() { i = super::wide::tint(p, cov, c); }
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::*;
@@ -1208,6 +1230,8 @@ unsafe fn tint(p: *mut u32, cov: &[u8], c: u32) {
 unsafe fn pour(p: *mut u32, s: &[u32], cov: &[u8]) {
     let n = cov.len().min(s.len());
     let mut i = 0;
+    #[cfg(target_arch = "aarch64")]
+    if super::wide::have() { i = super::wide::pour(p, s, cov); }
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::*;
@@ -1303,7 +1327,7 @@ mod tests {
     #[test]
     fn lines_on_top() {
         on_top();
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         { super::super::wide::without(on_top); }
     }
     fn on_top() {
@@ -1325,7 +1349,7 @@ mod tests {
             // and nothing beside it
             unsafe { dye(a.as_mut_ptr().add(1), n - 1, c); }
             assert!(a[0] == b[0] && a[1..].iter().all(|v| *v == c));
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             for mode in (0..29u8).filter(|m| quick::can(*m)) { for step in [0, 1] {
                 let (mut a, mut b) = (below.clone(), below.clone());
                 unsafe { quick::mix(a.as_mut_ptr(), if step == 0 { &px[..1] } else { &px }, step, &cov, mode); }

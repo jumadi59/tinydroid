@@ -323,7 +323,7 @@ pub unsafe fn ours(s: *const u8) -> bool { (s as *const u16).read_unaligned() >>
 /// # Safety
 /// As for `pack`
 pub unsafe fn quick(own: &Own, s: *mut u8, base: u32, o: *mut u8, most: usize) -> Option<usize> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if super::pixels::like(s) { return super::pack(s, o, most); }
     turn(s, s, base);
     let r = bytes::pack(Some(own), s, o, most);

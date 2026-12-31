@@ -27,7 +27,7 @@ This document explains the ideas and says in which files they are. [Building](bu
 | `java/tinydroid/` | system services: `Boot` start, `Pm` packages, `Atm` activities, `Am` processes, `Wm` windows, `Media`, `Installer`, `Settings` and others |
 | `apps/home/` | home screen, file manager, settings page |
 | `lang/` | what Tinydroid says, in other languages than English |
-| `host/src/` | the program for Linux (`unix/`) and Windows (`win/`); `main.rs` has the options and the script commands |
+| `host/src/` | the program for Linux (`unix/`), macOS (`mac/`) and Windows (`win/`); `main.rs` has the options and the script commands |
 | `web/` | the browser version |
 | `tests/`, `tools/` | tests, and what builds the system image and the packages |
 
@@ -399,6 +399,7 @@ The system image is one pack of blocks of 32 KiB that are compressed separately 
 ## When something breaks
 
 - The window on Linux (`host/src/unix/window.rs`) speaks the protocol of X11 over its socket (`x11.rs`), because a library for windows would take more memory than the home screen. The page in the browser and the window have the same interface to the device (`Front` in `serve.rs`). When another app comes, the process replaces itself; the socket and the number of the window go along, so the window stays. The picture lies in memory that the X server reads, too, and its pages go back a second after the last one. Another size than that of the device is made by the server (RENDER).
+- On macOS (`host/src/mac/`), the program uses a dedicated `dlmalloc` heap (`heap.rs`) and packs 16 KiB OS pages in groups of four 4 KiB logical pages on Apple Silicon (`cold.rs`). The native window (`window.rs`, `screen.rs`) and audio (`sound.rs`) load AppKit, QuartzCore, CoreGraphics, and AudioToolbox lazily via `dlopen`, so headless runs carry none of them, and the framebuffer returns its pages after one second of idle.
 - On Windows the app comes back by itself (`remember`, `rise` in `host/src/win/window.rs`). The broken process writes its record, starts the next one and ends. All of that happens without the heap and without locks, because those may be what is broken. An app that did not even run for half a minute goes back to the home screen.
 - If the main loop does not go round for 2 seconds, the place is written to the log; after 10 seconds the user is asked (`watch` in `host/src/win/mod.rs`).
 - If the main thread of an app does not take a touch for 10 seconds, Tinydroid offers to open the app again, as Android does (`Machine::listens`).

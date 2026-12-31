@@ -24,7 +24,7 @@ pub fn wrote(p: &str, n: usize, ram: bool) {
 /// A whole small file. Windows does not put anything into memory that the packer has locked (cold.rs), but says that the file cannot be read; and what comes from
 /// the heap may be just that. So it comes by way of the stack. And somebody else may have the file for a moment there, a virus scanner most of all.
 pub fn read(p: impl AsRef<std::path::Path>) -> std::io::Result<Vec<u8>> {
-    if cfg!(unix) { return std::fs::read(p); }
+    if cfg!(target_os = "linux") { return std::fs::read(p); }
     use std::io::Read;
     let mut n = 0;
     let mut f = loop {

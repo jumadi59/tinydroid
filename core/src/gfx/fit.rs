@@ -17,6 +17,16 @@ pub unsafe fn turn(from: *const u8, to: *mut u8, n: usize) {
             i += 4;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        const IDX: [u8; 16] = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
+        let idx = vld1q_u8(IDX.as_ptr());
+        while i + 4 <= n {
+            vst1q_u8(to.add(i * 4), vqtbl1q_u8(vld1q_u8(from.add(i * 4)), idx));
+            i += 4;
+        }
+    }
     while i < n {
         let v = (from.add(i * 4) as *const u32).read_unaligned();
         (to.add(i * 4) as *mut u32).write_unaligned(v & 0xff00_ff00 | (v & 0xff) << 16 | v >> 16 & 0xff);
@@ -109,6 +119,18 @@ fn mix(a: &[u32], b: &[u32], j: u16, k: u16, o: &mut [u32]) {
             i += 4;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let (half, jv, kv) = (vdupq_n_u16(128), vdupq_n_u16(j), vdupq_n_u16(k));
+        while i + 4 <= n {
+            let (p, q) = (vld1q_u8(a.as_ptr().add(i) as *const u8), vld1q_u8(b.as_ptr().add(i) as *const u8));
+            let lo = vaddq_u16(vmlaq_u16(vmulq_u16(vmovl_u8(vget_low_u8(p)), jv), vmovl_u8(vget_low_u8(q)), kv), half);
+            let hi = vaddq_u16(vmlaq_u16(vmulq_u16(vmovl_high_u8(p), jv), vmovl_high_u8(q), kv), half);
+            vst1q_u8(o.as_mut_ptr().add(i) as *mut u8, vcombine_u8(vshrn_n_u16::<8>(lo), vshrn_n_u16::<8>(hi)));
+            i += 4;
+        }
+    }
     while i < n { let (p, q) = (times(a[i], j as u32), times(b[i], k as u32)); o[i] = whole(p.0 + q.0, p.1 + q.1); i += 1; }
 }
 /// One more line, `k` of 256 of it. The sums: four pixels in eight numbers, two of 16 bits in each
@@ -129,6 +151,20 @@ fn add(a: &[u32], k: u16, first: bool, sum: &mut [u32]) {
             i += 4;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let kv = vdupq_n_u16(k);
+        while i + 4 <= n {
+            let p = vld1q_u8(a.as_ptr().add(i) as *const u8);
+            let to = sum.as_mut_ptr().add(i * 2) as *mut u16;
+            let (mut lo, mut hi) = (vmulq_u16(vmovl_u8(vget_low_u8(p)), kv), vmulq_u16(vmovl_high_u8(p), kv));
+            if !first { lo = vaddq_u16(lo, vld1q_u16(to)); hi = vaddq_u16(hi, vld1q_u16(to.add(8))); }
+            vst1q_u16(to, lo);
+            vst1q_u16(to.add(8), hi);
+            i += 4;
+        }
+    }
     while i < n { let t = times(a[i], k as u32); let s = &mut sum[i * 2..][..2]; if first { (s[0], s[1]) = t; } else { s[0] += t.0; s[1] += t.1; } i += 1; }
 }
 fn done(sum: &[u32], o: &mut [u32]) {
@@ -142,6 +178,18 @@ fn done(sum: &[u32], o: &mut [u32]) {
             let p = sum.as_ptr().add(i * 2) as *const __m128i;
             let f = |v| _mm_srli_epi16(_mm_add_epi16(v, half), 8);
             _mm_storeu_si128(o.as_mut_ptr().add(i) as *mut __m128i, _mm_packus_epi16(f(_mm_loadu_si128(p)), f(_mm_loadu_si128(p.add(1)))));
+            i += 4;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let half = vdupq_n_u16(128);
+        while i + 4 <= n {
+            let p = sum.as_ptr().add(i * 2) as *const u16;
+            let lo = vshrn_n_u16::<8>(vaddq_u16(vld1q_u16(p), half));
+            let hi = vshrn_n_u16::<8>(vaddq_u16(vld1q_u16(p.add(8)), half));
+            vst1q_u8(o.as_mut_ptr().add(i) as *mut u8, vcombine_u8(lo, hi));
             i += 4;
         }
     }

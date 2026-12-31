@@ -29,3 +29,6 @@ mod vp8tab;
 pub mod words;
 #[cfg(target_arch = "x86_64")]
 mod wide;
+#[cfg(target_arch = "aarch64")]
+#[path = "wide_a64.rs"]
+mod wide;

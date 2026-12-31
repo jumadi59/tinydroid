@@ -22,8 +22,11 @@ mod link;
 mod net;
 mod one;
 mod real;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[path = "unix/mod.rs"]
+mod os;
+#[cfg(target_os = "macos")]
+#[path = "mac/mod.rs"]
 mod os;
 #[cfg(windows)]
 #[path = "win/mod.rs"]
@@ -33,12 +36,12 @@ mod serve;
 mod web;
 mod card;
 mod vault; mod tally;
-#[cfg(all(feature = "trace", unix))]
+#[cfg(all(feature = "trace", target_os = "linux"))]
 mod prof;
-#[cfg(all(feature = "trace", unix))]
+#[cfg(all(feature = "trace", target_os = "linux"))]
 #[global_allocator]
 static A: prof::Prof = prof::Prof;
-#[cfg(all(not(feature = "trace"), unix))]
+#[cfg(all(not(feature = "trace"), target_os = "linux"))]
 #[global_allocator]
 static A: big::Big<std::alloc::System> = big::Big(std::alloc::System);
 use tinydroid_core::gfx::geom::IRect;
@@ -191,7 +194,9 @@ fn leave(m: &mut Machine) {
 fn wrote() -> String { format!("written to the disk: {:.1} MB; only in RAM: {:.1} MB", os::written() as f64 / 1048576., disk::ram() as f64 / 1048576.) }
 #[cfg(windows)]
 const FIRST: &str = "  (nothing)        a window with the home screen; --offline: without network\n  --check [FILE]   try out whether everything works on this computer; what comes out is a text\n";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const FIRST: &str = "  (nothing)        a native macOS window with the home screen; --offline: without network\n";
+#[cfg(not(any(windows, target_os = "macos")))]
 const FIRST: &str = "  (nothing)        a window with the home screen, on the display that DISPLAY names; --offline: without network\n";
 const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --app FILE       install an APK for this run (repeatable); APKs in storage/data/app stay.
@@ -228,7 +233,7 @@ fn main() {
     let tell = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |i| if !tinydroid_core::a64::trap::heard(i) { tell(i); tally::panicked(i); std::process::abort() }));
     os::init();
-    #[cfg(all(feature = "trace", unix))]
+    #[cfg(all(feature = "trace", target_os = "linux"))]
     if std::env::var("TINYDROID_HEAP").is_ok() { prof::begin(); }
     #[cfg(feature = "trace")]
     if std::env::var_os("TINYDROID_USED").is_some() { tinydroid_core::dex::used::ON.store(true, std::sync::atomic::Ordering::Relaxed); }
@@ -310,8 +315,12 @@ fn main() {
     }
     // the system image lies next to the program, or at the top of the source tree
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_default();
-    let home = [exe.clone(), exe.join("../.."), ".".into()].into_iter().find(|d| d.join("image/system").exists()).unwrap_or(exe);
+    let home = [exe.clone(), exe.join("../Resources"), exe.join("../.."), ".".into()].into_iter().find(|d| d.join("image/system").exists()).unwrap_or_else(|| exe.clone());
     let at = |p: &str| home.join(p).to_string_lossy().into_owned();
+    #[cfg(target_os = "macos")]
+    if o.data.is_empty() && exe.ends_with("Contents/MacOS") {
+        if let Ok(h) = std::env::var("HOME") { if !h.is_empty() { o.data = format!("{h}/Library/Application Support/Tinydroid/storage"); } }
+    }
     if o.data.is_empty() { o.data = at("storage"); }
     #[cfg(windows)]
     {
@@ -321,13 +330,17 @@ fn main() {
         o.window = o.serve.is_none() && raw.is_empty() && !o.program && !a.iter().any(|x| x == "--script");
         if !o.window { os::console(); } else { o.cfg.net = !off; if o.adb.is_none() { o.adb = Some(5555); } }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         // (an app that comes next has an empty script, and the window of the one before)
-        let own = a.iter().any(|x| x == "--script") && !o.fds.as_ref().is_some_and(|f| f.starts_with("x11,"));
+        let own = a.iter().any(|x| x == "--script") && !o.fds.as_ref().is_some_and(|f| f.starts_with("x11,") || f.starts_with("mac,"));
         o.screen = o.serve.is_none() && raw.is_empty() && !o.program && !own && o.link.is_none();
         if o.screen {
-            if !os::screen::there() { eprintln!("There is no display for a window here (DISPLAY is not set). With --serve 8080 the screen is a page in the browser: http://localhost:8080/"); std::process::exit(2); }
+            if !os::screen::there() {
+                if cfg!(target_os = "macos") { eprintln!("There is no graphical session for a window here. With --serve 8080 the screen is a page in the browser: http://localhost:8080/"); }
+                else { eprintln!("There is no display for a window here (DISPLAY is not set). With --serve 8080 the screen is a page in the browser: http://localhost:8080/"); }
+                std::process::exit(2);
+            }
             o.cfg.net = true;
             tinydroid_core::lang::speak(&language(&o));
         }
@@ -373,7 +386,7 @@ fn main() {
 }
 /// The languages of the device, for what is said before there is one: those for this run, those that were chosen in its settings, or those of this computer. (Its folder may be another one
 /// than the one beside the program: `window_first`.)
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn language(o: &Opt) -> String {
     #[cfg(windows)]
     let var = |k| std::env::var(k).ok();
@@ -409,9 +422,9 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     #[cfg(windows)]
     if o.window { window_first(&mut o)?; }
     // the window first: how big the device is depends on the monitor
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut screen = if o.screen { let old = o.fds.as_deref().and_then(os::screen::Screen::resume); let new = old.is_none(); Some((match old { Some(s) => s, None => os::screen::Screen::new().map_err(|e| format!("{e}. With --serve 8080 the screen is a page in the browser"))? }, new)) } else { None };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some((s, new)) = &mut screen {
         if !std::env::args().any(|a| a == "--size" || a == "--tv") { let (w, h, dpi) = s.fit(); (o.cfg.w, o.cfg.h) = (w, h); if !std::env::args().any(|a| a == "--dpi") { o.cfg.dpi = dpi; } }
         s.begin(*new, o.cfg.w, o.cfg.h, &o.data);
@@ -462,7 +475,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     let sound = std::rc::Rc::new(std::cell::RefCell::new(Sound::default()));
     let page = match o.serve { Some(p) => Some(match o.fds.as_deref().and_then(serve::Serve::resume) { Some(w) => w, None => { println!("http://localhost:{p}/"); serve::Serve::new(p)? } }), None => None };
     let page = page.map(|mut w| -> std::rc::Rc<std::cell::RefCell<dyn serve::Front>> { w.data = o.data.clone(); w.size = (o.cfg.w, o.cfg.h); std::rc::Rc::new(std::cell::RefCell::new(w)) });
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let page = page.or(screen.map(|s| -> std::rc::Rc<std::cell::RefCell<dyn serve::Front>> { std::rc::Rc::new(std::cell::RefCell::new(s.0)) }));
     let view = match &page { Some(w) => View::Front(w.clone()), #[cfg(windows)] None if o.window => View::Window, None => View::Nowhere };
     let host = Box::new(H { data: o.data.clone(), shelf: None, t0, seen: Default::default(), quiet: o.quiet, net: net::Net::new(o.cfg.net, o.proxy.clone()), sound: sound.clone(), view, fonts: Default::default() });
@@ -738,7 +751,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
                 let t = l.iter().fold([0; 2], |t, x| [t[0] + x.1[0], t[1] + x.1[1]]);
                 println!("{:7.3} tables{}: {:.1} MB, open {:.1} MB; {}\n  {}", t0.elapsed().as_secs_f64(), w.get(1).map_or(String::new(), |n| format!(" {n}")), t[0] as f64 / 1048576., t[1] as f64 / 1048576., l.iter().map(|(n, x)| format!("{n} {}/{}", x[1] >> 10, x[0] >> 10)).collect::<Vec<_>>().join(", "), m.vm.near.report());
             }
-            #[cfg(all(feature = "trace", unix, target_pointer_width = "64"))]
+            #[cfg(all(feature = "trace", target_os = "linux", target_pointer_width = "64"))]
             "holes" => print!("{}{}", cold::holes(), tinydroid_core::a64::blocks::report()),
             #[cfg(feature = "trace")]
             "contents" => {
@@ -853,7 +866,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
             "maps" => println!("{}", os::places()),
             #[cfg(feature = "lazy")]
             "lazy" => { let mut v = tinydroid_core::mem::list(); v.sort_by_key(|x| std::cmp::Reverse(x.2)); let m = std::fs::read_to_string("/proc/self/maps").unwrap_or_default(); println!("{:7.3} lazy: {} of {} KiB read", t0.elapsed().as_secs_f64(), tinydroid_core::mem::usage().1 >> 10, tinydroid_core::mem::usage().0 >> 10); for (b, n, f) in v.iter().take(24) { let nm = m.lines().find(|l| l.starts_with(&format!("{b:x}-"))).and_then(|l| l.rsplit('/').next()).unwrap_or("?"); println!("  {:>7} of {:>7} KiB {nm}", f >> 10, n >> 10); } }
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             "smaps" => { let _ = std::fs::write(w[1], std::fs::read_to_string("/proc/self/smaps").unwrap_or_default()); }
             // from here on, as --trace
             #[cfg(feature = "trace")]
@@ -862,16 +875,16 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
             "native" => println!("{}", tinydroid_core::a64::hle::holders::report(&mut m.vm, c[6..].trim().parse().unwrap_or(40))),
             #[cfg(feature = "trace")]
             "pcs" => { tinydroid_core::a64::hle::holders::pcs(&mut m.vm, 0); run_for(&mut m, f(1) as u64, false); println!("{}", tinydroid_core::a64::hle::holders::pcs(&mut m.vm, 60)); }
-            #[cfg(all(unix, feature = "trace", target_arch = "x86_64"))]
+            #[cfg(all(target_os = "linux", feature = "trace", target_arch = "x86_64"))]
             "who" => { let on = w.get(1) == Some(&"on"); let l = if on { vec![] } else { let mut l: Vec<(String, usize, usize)> = m.vm.places().into_iter().map(|(n, a, b)| (n.into(), a, b)).collect(); l.extend(tinydroid_core::a64::hle::holders::places(&mut m.vm)); l }; prof::who(on, &std::env::var("TINYDROID_WHO").unwrap_or("/tmp/who.txt".into()), &|ip| tinydroid_core::dj::place(&m.vm, ip), &|| l.clone()) }
-            #[cfg(all(feature = "trace", unix))]
+            #[cfg(all(feature = "trace", target_os = "linux"))]
             "cpu" => { prof::VM.store(&mut *m.vm, std::sync::atomic::Ordering::Relaxed); prof::cpu(w.get(1) == Some(&"on"), &std::env::var("TINYDROID_CPU").unwrap_or("/tmp/cpu.txt".into()), &|ip| { #[cfg(target_arch = "x86_64")] { tinydroid_core::dj::place(&m.vm, ip) } #[cfg(not(target_arch = "x86_64"))] { let _ = ip; None } }); if w.get(1) != Some(&"on") { prof::java(&|k| m.vm.mpretty(k), f(2).max(40.) as usize); } }
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             "malloc" => {
                 let show = |w: &str| { let i = unsafe { libc::mallinfo2() }; let st = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default(); let mut on = false; let mut r = 0u64; for l in st.lines() { if l.contains('-') && l.contains(" rw") { on = l.ends_with("[heap]"); } if on && l.starts_with("Rss:") { r += l.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap(); } } println!("{:7.3} malloc {w}: heap rss {} KiB; brk {} KiB, used {} KiB, free {} KiB; mapped {} KiB in {}", t0.elapsed().as_secs_f64(), r, i.arena >> 10, i.uordblks >> 10, i.fordblks >> 10, i.hblkhd >> 10, i.hblks); };
                 show("now"); if c.contains("trim") { unsafe { libc::malloc_trim(0); } show("trimmed"); }
             }
-            #[cfg(all(feature = "trace", unix))]
+            #[cfg(all(feature = "trace", target_os = "linux"))]
             "heap" => { println!("{:7.3} live allocations {} KiB", t0.elapsed().as_secs_f64(), prof::LIVE.load(std::sync::atomic::Ordering::Relaxed) >> 10); if let Ok(p) = std::env::var("TINYDROID_HEAP") { prof::dump(&p); } }
             "poke" => {
                 // poke a.b.Class field value: change a static field of an app, to switch its own logging on

@@ -61,10 +61,21 @@ fn find(l: &[u32; 16], want: u32, end: u32) -> Option<usize> {
         let m = _mm_movemask_epi8(_mm_packs_epi16(_mm_packs_epi32(four(0), four(1)), _mm_packs_epi32(four(2), four(3))));
         if m == 0 { None } else { Some(m.trailing_zeros() as usize) }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let (w, one, e) = (vdupq_n_u32(want), vdupq_n_u32(1), vdupq_n_u32(end - 1));
+        let four = |i: usize| vcltq_u32(vsubq_u32(veorq_u32(vld1q_u32(l.as_ptr().add(i * 4)), w), one), e);
+        let p0 = vcombine_u16(vmovn_u32(four(0)), vmovn_u32(four(1)));
+        let p1 = vcombine_u16(vmovn_u32(four(2)), vmovn_u32(four(3)));
+        let b = vcombine_u8(vmovn_u16(p0), vmovn_u16(p1));
+        let nib = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(b))));
+        if nib == 0 { None } else { Some((nib.trailing_zeros() / 4) as usize) }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     slow(l, want, end)
 }
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn slow(l: &[u32; 16], want: u32, end: u32) -> Option<usize> { l.iter().position(|w| (w ^ want).wrapping_sub(1) < end - 1) }
 
 impl Answers {

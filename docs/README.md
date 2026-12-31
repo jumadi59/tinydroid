@@ -2,7 +2,7 @@
 
 ## Using Tinydroid
 
-- [Usage](usage.md): Windows, Linux and the browser, installing apps, adb, options, keys, limitations, and [what to do when something goes wrong](usage.md#when-something-goes-wrong)
+- [Usage](usage.md): Windows, Linux, macOS and the browser, installing apps, adb, options, keys, limitations, and [what to do when something goes wrong](usage.md#when-something-goes-wrong)
 - [Apps that have been tried](apps.md): what works and what does not
 - [Privacy](privacy.md): what the statistics send, and how to turn them off
 

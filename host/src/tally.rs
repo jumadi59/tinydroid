@@ -33,7 +33,7 @@ pub fn begin(data: &str) -> Option<String> {
     let key = std::env::var("TINYDROID_STATS").ok().or(key);
     let key = key.filter(|k| !k.is_empty())?;
     let _ = DATA.set(data.into());
-    Some(format!("{}{key} {VERSION} {}", if key.contains(' ') { String::new() } else { format!("{TO} ") }, if cfg!(windows) { "windows" } else { "linux" }))
+    Some(format!("{}{key} {VERSION} {}", if key.contains(' ') { String::new() } else { format!("{TO} ") }, if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" }))
 }
 /// This app is in front from now on (`Host::runs`).
 pub fn runs(app: &str, version: &str, own: bool) {
@@ -108,7 +108,9 @@ fn processor() -> String {
     let b: Vec<u8> = (0x8000_0002..=0x8000_0004).map(|k| __cpuid(k)).flat_map(|r| [r.eax, r.ebx, r.ecx, r.edx]).flat_map(u32::to_le_bytes).take_while(|b| *b != 0).collect();
     String::from_utf8_lossy(&b).into_owned()
 }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(target_os = "macos", not(target_arch = "x86_64")))]
+fn processor() -> String { os::processor() }
+#[cfg(not(any(target_arch = "x86_64", target_os = "macos")))]
 fn processor() -> String { String::new() }
 /// What kind of computer this is: its system, GB of memory, its processor, how many threads that has and of which kind it is, and the graphics card
 fn computer() -> [String; 6] {

@@ -22,7 +22,7 @@ struct Ghost { s: Space, parts: BTreeMap<usize, Part>, free: BTreeMap<usize, usi
 static mut G: Option<Ghost> = None;
 #[allow(static_mut_refs)]
 fn g() -> Option<&'static mut Ghost> { unsafe { G.as_mut() } }
-const PAGE: usize = 4096;
+const PAGE: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { 16384 } else { 4096 };
 fn up(n: usize) -> usize { (n + PAGE - 1) & !(PAGE - 1) }
 
 pub fn provide(s: Space) { let top = s.lo; unsafe { G = Some(Ghost { s, parts: BTreeMap::new(), free: BTreeMap::new(), top }); } }

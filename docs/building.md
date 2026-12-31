@@ -63,6 +63,27 @@ The flags for this target are in `.cargo/config.toml`. `RUSTFLAGS` in the enviro
 
 Under Wine it starts for [our tests on GitHub](testing.md#windows-and-the-browser) only, because no program can see from in there what else runs on the computer. To try it yourself, make a [package](#packages) and start that on a computer with Windows.
 
+## macOS
+
+    brew install openjdk@17 e2fsprogs
+    tools/dev/setup.sh
+    tools/dev/java.sh
+    tools/mac/angle.sh                        # optional: Metal-backed ANGLE for OpenGL ES 3 GPU acceleration
+    cargo build --release -p tinydroid --no-default-features
+    target/release/tinydroid
+
+When started in a macOS graphical session, `tinydroid` opens a native AppKit/QuartzCore window with CoreAudio sound; over SSH or without a graphical session, use `--serve 8080 --net` or `--script "..."`. OpenGL ES hardware rendering loads ANGLE on Metal (`libEGL.dylib` + `libGLESv2.dylib`) from `TINYDROID_ANGLE`, beside the executable, `../Frameworks`, `~/tinydroid-tools/angle`, or Homebrew, renders fullscreen 3D directly into a `CAMetalLayer`, and falls back to the CPU renderer otherwise.
+
+To package a signed macOS `.app` bundle (with Hardened Runtime `MAP_JIT` entitlements in `tools/mac/entitlements.plist` and auto-bundled ANGLE Metal Frameworks) and a drag-to-Applications `.dmg`:
+
+    tools/mac/bundle.sh image target/Tinydroid.app
+    tools/mac/dmg.sh target/Tinydroid.app target/tinydroid-macos.dmg
+
+For a full distributable macOS `.dmg` (with embedded update payload, pre-warmed platform indexes, and `openjdk-classes-src.tar.gz` beside it; add `--universal` for a fat `arm64` + `x86_64` binary):
+
+    tools/dist-mac.sh image target/tinydroid-macos.dmg
+    CODESIGN_ID="Developer ID Application: ..." NOTARY_PROFILE="tinydroid" tools/dist-mac.sh image target/tinydroid-macos-universal.dmg --universal
+
 ## WebAssembly
 
     rustup target add wasm32-unknown-unknown
@@ -78,6 +99,7 @@ Behind the address of the page, `?level=2` puts every message into its log, and 
 
     tools/dist.sh image tinydroid-linux-x86_64.tar.xz
     tools/dist-win.sh image tinydroid-windows-x86_64.zip
+    tools/dist-mac.sh image tinydroid-macos.dmg
 
 Both need `tools/dev/java.sh` before, and a [real computer](usage.md#one-device-per-computer), because a device starts on the way. They build the program without the test switches, start a development build once to make the index of all classes, and pack the program with the image, `LICENSE` and `NOTICE`. Beside the package they put `openjdk-classes-src.tar.gz`, the source code of the classes in the image that come from OpenJDK (`tools/licences.sh`). The GPL wants it offered at the same place, so it has to go wherever the package goes. A program from these scripts also has the Java part in it, so that it can repair the `image/` of another version when somebody updates by copying only the program (`host/src/own.rs`).
 

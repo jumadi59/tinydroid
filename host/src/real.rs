@@ -6,8 +6,8 @@ use crate::os::real as its;
 
 /// Why there is no computer for a device here; None: there is one. In a few words of English: if this should ever be wrong about a real computer, somebody has to find out why
 pub fn not() -> Option<String> { its::apart().or_else(|| guest().filter(|_| !tests())) }
-/// The tests of this project run on computers of GitHub, and those are virtual ones of Microsoft and Amazon, with this on their case. What is built for the tests starts there; what people get, in no virtual machine at all
-pub fn tests() -> bool { cfg!(feature = "github") && std::env::var_os("GITHUB_ACTIONS").is_some() && its::case(&["7783-7084-3265-9085-8269-3286-77", "Amazon EC2"]) }
+/// The tests of this project run on computers of GitHub, and those are virtual ones of Microsoft, Amazon and Apple, with this on their case. What is built for the tests starts there; what people get, in no virtual machine at all
+pub fn tests() -> bool { cfg!(feature = "github") && std::env::var_os("GITHUB_ACTIONS").is_some() && its::case(&["7783-7084-3265-9085-8269-3286-77", "Amazon EC2", "VirtualMac2,1"]) }
 /// Is this a virtual machine?
 pub fn guest() -> Option<String> { its::guest().or_else(|| parts(&its::parts())) }
 
