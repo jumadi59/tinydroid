@@ -4,6 +4,7 @@ on:
   push: { branches: [main] }
   pull_request:
   public:
+  workflow_dispatch:
 permissions: { contents: read }
 concurrency: { group: "test-${{ github.ref }}", cancel-in-progress: true }
 
